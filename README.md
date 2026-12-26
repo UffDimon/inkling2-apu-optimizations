@@ -11,7 +11,7 @@
 - **System Memory:** 32 GB Dual-Channel DDR4 (`~42 GB/s` sustained real-world bandwidth), shared between CPU and iGPU (`26 GiB` GTT pool via `amdgpu.gttsize=26624`).
 - **Models:**
   - **Part 1 (Stages 1–8):** Thinking Machines Lab **Inkling 2 Mini** / **Swift** (`26.4B` total, 128 routed experts, top-8 routing, 24 physical → 48 effective looped layer-visits, `200K` vocab) quantized to `GSQ-RCO-IQ3_S` (`10.63 GiB`).
-  - **Part 2 (Stages 9–11):** Fermion Research **Neutrino-2** (`4.86 GiB` packed QAT 1.34-bit trellis experts + 2–5-bit attention/LM-head) + **Neutrino-2-Draft** (`0.24 GiB` speculative draft head), running on AMD Vulkan via [`danslo/neutrino2-vulkan`](https://github.com/danslo/neutrino2-vulkan) + our Vega 7 / Zen 3 delta patch ([neutrino2-vega7-addon.patch](./neutrino2-vega7-addon.patch)).
+  - **Part 2 (Stages 9–11):** Fermion Research **Neutrino-2** (`4.86 GiB` packed QAT 1.34-bit trellis experts + 2–5-bit attention/LM-head) + **Neutrino-2-Draft** (`0.24 GiB` speculative draft head), running natively on AMD Vega 7 Vulkan via [`danslo/neutrino2-vulkan`](https://github.com/danslo/neutrino2-vulkan) `main` (which now includes `emulated-dot-product.patch`, `opt-11-split-tiles.patch`, and `opt-12-fewer-waits.patch`), plus our optional Zen 3 / recurrent `Top-K=6` add-on ([neutrino2-vega7-addon.patch](./neutrino2-vega7-addon.patch)).
 
 ### The Full Journey on the Same 35W APU
 
@@ -25,9 +25,9 @@
 | **Stage 6: `LoopCD-Hidden` Last-Step Refinement** | Contrastive hidden-state refinement (`arXiv:2610.02185`) contrasting **Pass 2 vs. Pass 1** ($h_{\text{cd}} = 1.08\,h_2 - 0.08\,h_1$) before Coda layers `18–23` | `GSQ-RCO-IQ3_S` (`10.63 GiB`) | `8,192` (`K8/V8`) | `37.88` | `62.06` | `11.62` | Cuts thinking-loop bloat by **`~30.5%`** on AIME math proofs (`226` $\rightarrow$ `157` tokens) at zero extra layer passes |
 | **Stage 7: Recurrent-Only MoE Tail-Expert Pruning** | Dynamic per-pass `INK_MOE_TOP_K=6` (`INK_MOE_RECURRENT_ONLY=1`) + `llama-graph.cpp` fix: keeps `8/128` experts on Prefill + Prelude + Pass 0 + Coda, prunes to `6/128` on Recurrent Passes 1 & 2 | `GSQ-RCO-IQ3_S` (`10.63 GiB`) | `8,192` (`K8/V8`) | `38.01` | `61.98` | `12.30 ± 0.01` | **`+5.85%` decode bandwidth win** (`12.07 tok/s` in `llama-server`) with 100% 8-expert proof accuracy |
 | **Stage 8: Asymmetric `K8/V4` (`q4_1`) @ `16K–64K` Context** | Switched KV cache from symmetric `-ctk q8_0 -ctv q8_0` to asymmetric `-ctk q8_0 -ctv q4_1` (later `b13171` + `Swift-IQ3_S` @ `64K`: `39.29 / 63.72 / 12.28`) | `GSQ-RCO-IQ3_S` (`10.63 GiB`) | `16K–64K` (`K8/V4 q4_1`) | `39.29` | `63.72` | `12.28` (`15.5` code) | Doubled+ context window while matching `K8/V8` speed; `~2.8x` faster prefill & `~2.0x` faster decode vs. Stage 1 |
-| **Stage 9: `Neutrino-2` Packed + Vega 7 Int-Dot Unlock** | [`danslo/neutrino2-vulkan`](https://github.com/danslo/neutrino2-vulkan) (`llama.cpp v1.1.1`) + 7-line `shader_integer_dot_support` Vega 7 unlock ([issue #3](https://github.com/danslo/neutrino2-vulkan/issues/3)) | `Neutrino-2` Packed (`4.86 GiB`) | `64K` (`K8/V4`) | `64.90` | `76.98` | `14.67 ± 0.06` | Fixed `4.83 tok/s` Vega 7 CPU fallback; **-54% model size**, **+65% `pp128`**, **+19.5% plain `tg64`** vs. Stage 8 |
-| **Stage 10: `Neutrino-2-Draft` Head (`n-max=2`) + `131K K8/V8`** | Added `0.24 GiB` `draft-dspark` head (`--spec-type ngram-mod,draft-dspark`) + upgraded KV back to `q8_0/q8_0` at full native `131K` context + `unslothai#447` AVX2 `expf4` backport | `Neutrino-2` + Draft (`5.10 GiB`) | **`131,072` (`K8/V8 q8_0`)** | `~65.5` | `78.81` | `14.73` plain (`14.7–20.6` draft) | Flipped the old DDR4 neural-drafter penalty into a massive win; `q8_0/q8_0` beat `f16/f16` at 8K depth (`12.68` vs `11.98 t/s`); existing `mmproj` Vision works at `20.0 t/s` |
-| **🏆 Stage 11: Recurrent-Only `Top-K=6` (`MAX_TOKENS=4`) + Submit Tuning** | Ported Stage 7 recurrent-only `INK_MOE_TOP_K=6` (`MAX_TOKENS=4` to cover draft verification) + `GGML_VK_MAX_NODES_PER_SUBMIT=400` | **`Neutrino-2` + Draft (`5.10 GiB`)** | **`131,072` (`K8/V8 q8_0`)** | **`66.28`** | **`78.91`** | **`15.65 ± 0.02` plain** (**`15.5–22.5` live draft**) | **3.6× faster `pp128`, 3.5× faster `pp512`, 2.5×–3.6× faster decode, 16× larger context, -67% model size vs. Stage 1!** |
+| **Stage 9: `Neutrino-2` Packed + Upstream Vega 7 Support** | [`danslo/neutrino2-vulkan`](https://github.com/danslo/neutrino2-vulkan) `main` (`8269598`, `llama.cpp v1.1.1`) incl. `opt-11-split-tiles`, `opt-12-fewer-waits`, and upstreamed `emulated-dot-product.patch` ([issue #3](https://github.com/danslo/neutrino2-vulkan/issues/3)) | `Neutrino-2` Packed (`4.86 GiB`) | `64K–131K` (`F16` / `K8/V8`) | `67.55` | `78.97` | `15.25 ± 0.01` (`15.08` `K8/V8`) | Works out of the box on Vega 7 (fixed `4.83 tok/s` CPU fallback upstream); **-54% model size**, **+72% `pp128`**, **+24% plain `tg64`** vs. Stage 8 |
+| **Stage 10: `Neutrino-2-Draft` Head (`n-max=2`) + `131K K8/V8`** | Added `0.24 GiB` `draft-dspark` head (`--spec-type ngram-mod,draft-dspark`) + upgraded KV back to `q8_0/q8_0` at full native `131K` context + `unslothai#447` AVX2 `expf4` backport | `Neutrino-2` + Draft (`5.10 GiB`) | **`131,072` (`K8/V8 q8_0`)** | `~67.2` | `78.70` | `15.08` plain (`15.1–21+` draft) | Flipped the old DDR4 neural-drafter penalty into a massive win; `q8_0/q8_0` hits `12.96 t/s` at `d=8192` (`+2.2%` with `opt-11`/`opt-12`); existing `mmproj` Vision works at `20.0 t/s` |
+| **🏆 Stage 11: Recurrent-Only `Top-K=6` (`MAX_TOKENS=4`) + Submit Tuning** | Added optional Zen 3 `#447` + Stage 7 recurrent-only `INK_MOE_TOP_K=6` (`MAX_TOKENS=4` to cover draft verification) + `GGML_VK_MAX_NODES_PER_SUBMIT=400` on top of upstream `main` (`8269598`) | **`Neutrino-2` + Draft (`5.10 GiB`)** | **`131,072` (`K8/V8 q8_0`)** | **`67.15`** | **`78.72`** | **`16.07 ± 0.01` plain** (**`15.5–22.5` live draft**, `20.96` code) | **3.6× faster `pp128`, 3.5× faster `pp512`, 2.6×–3.6× faster decode, 16× larger context, -67% model size vs. Stage 1!** |
 
 ---
 
@@ -42,14 +42,14 @@ All `llama-bench` runs below used identical flags (`-ngl 99 -t 6 -fa 1 -ub 512 -
 | **`b13171`** *(Part 1 prod, `Swift-IQ3_S`, `Top-K=6` + 9 custom shaders)* | `10.63 GiB` | `39.29 t/s` | `63.72 t/s` | `12.28 t/s` | `12.3–15.5 t/s` (`ngram-mod`) | Yes | Previous baseline |
 | **`b13683`** *(upstream `unslothai/llama.cpp`, `Swift-IQ3_S`, `Top-K=6`)* | `10.63 GiB` | `41.46 t/s` | `71.93 t/s` | `11.48 t/s` | — | Yes | Faster prefill (+12.9%), slower decode (-6.5%, lacks `vengeful180` fused shaders) |
 | **`Majorana-1`** *(`SyzygyResearch/llama.cpp-mach` Vulkan)* | `5.31 GiB` | `5.18 t/s` | *GPU TDR crash* | `3.76 t/s` | — | No | Generic trellis Vulkan shader is compute-starved on 7-CU Vega |
-| **`Neutrino-2` Packed + Draft** *(`danslo/neutrino2-vulkan` + [neutrino2-vega7-addon.patch](./neutrino2-vega7-addon.patch))* | **`4.86 + 0.24 GiB`** | **`66.28 t/s`** | **`78.91 t/s`** | **`15.65 t/s`** | **`15.5–22.5 t/s`** (`n-max=2`) / **`13.1–23.2 t/s`** (`n-max=3`) | **Yes (`20.0 t/s`)** | **Clear winner across every metric** |
+| **`Neutrino-2` Packed + Draft** *(`danslo/neutrino2-vulkan` `main` `8269598`, pure upstream `Top-K=8`)* | **`4.86 + 0.24 GiB`** | **`67.55 t/s`** | **`78.97 t/s`** | **`15.25 t/s`** (`15.08` `K8/V8`) | `15.1–21+ t/s` (`n-max=2`) | **Yes (`20.0 t/s`)** | **Works out of the box on Vega 7!** |
+| **`Neutrino-2` + Optional Zen 3 / `Top-K=6` Add-on** *(`main` + [neutrino2-vega7-addon.patch](./neutrino2-vega7-addon.patch))* | **`4.86 + 0.24 GiB`** | **`67.15 t/s`** | **`78.72 t/s`** | **`16.07 t/s`** (`K8/V8`) | **`15.5–22.5 t/s`** (`20.96` code) | **Yes (`20.0 t/s`)** | **Fastest overall (+5.4% over upstream `tg64`)** |
 
-### B. Root-Causing the Vega 7 CPU Fallback (`4.83` $\rightarrow$ `64.90 tok/s`)
-Out of the box, `danslo/neutrino2-vulkan` ran at only **`4.83 tok/s` (`~583% CPU`)** on Vega 7 `gfx90c`. Inspecting `ggml-vulkan.cpp` isolated the exact cause ([danslo/neutrino2-vulkan#3](https://github.com/danslo/neutrino2-vulkan/issues/3)):
-- On GCN5 (`gfx90c`), Mesa RADV exposes `VK_KHR_shader_integer_dot_product` with `shaderIntegerDotProduct = true` (emulated cleanly in GPU ALU), **but** reports `integerDotProduct4x8BitPacked*Accelerated = false` (no RDNA2+ hardware `v_dot4` instruction).
-- Upstream `ggml-vulkan.cpp` clears `device->integer_dot_product` to `false` when the hardware-accelerated flags are false (so standard `Q8_0`/`Q4_K` shaders don't use emulated int-dot).
-- Because `neutrino2-vulkan` gated `pipeline_mul_mat_id_tb*` and `pipeline_inkling2_nf` on `device->integer_dot_product`, all trellis expert and NF attention/LM-head matmuls silently fell back to CPU!
-- Adding a separate 7-line `device->shader_integer_dot_support` flag (true whenever the Vulkan extension + `shaderIntegerDotProduct` feature are present) and using it **only** for Neutrino-2's pipelines unlocked 100% Vega 7 GPU execution (and `vulkaninfo` confirmed Vega 7 already exposes `subgroupSizeControl = true` + `computeFullSubgroups = true`, so `danslo`'s `tb_can_split` / `nf_split = 4` row-splitting shaders activate automatically!).
+### B. Upstreamed Vega 7 Support & `opt-11`/`opt-12` Gains (`4.83` $\rightarrow$ `78.97` / `15.25 tok/s`)
+Initially, `neutrino2-vulkan` fell back to CPU (`4.83 tok/s`) on Vega 7 `gfx90c` because `ggml-vulkan` clears `device->integer_dot_product` when hardware `v_dot4` acceleration is absent even though Mesa RADV exposes `VK_KHR_shader_integer_dot_product` in SPIR-V.
+- **Now fixed upstream:** Following our report ([danslo/neutrino2-vulkan#3](https://github.com/danslo/neutrino2-vulkan/issues/3)), `danslo` merged **`emulated-dot-product.patch`** directly into `danslo/neutrino2-vulkan` `main` (PR `#7`), so **Vega 7 now works out of the box with zero custom Vulkan patches**.
+- **`opt-11-split-tiles.patch` + `opt-12-fewer-waits.patch` on Vega 7:** Controlled back-to-back `llama-bench` runs on `main` (`8269598`, pure `Top-K=8`) improved Vega 7 decode by **`+2.4%`** across the board (`tg64`: `14.89 → 15.25 t/s` `F16`, `14.73 → 15.08 t/s` `K8/V8`, and `12.68 → 12.96 t/s` at `d=8192` `K8/V8`) with no prompt regression (`pp512`: `78.97 t/s`).
+- Because Vega 7 support is now upstream, [neutrino2-vega7-addon.patch](./neutrino2-vega7-addon.patch) is now a **purely optional 3-file add-on** containing only the Zen 3 AVX2 `expf4` 201K-vocab sampler (`unslothai#447`) and env-gated recurrent-only `INK_MOE_TOP_K=6`.
 
 ### C. Why the Old "No Neural Drafters on DDR4" Rule Flipped 180°
 In Part 1 (`IQ3_S` `3.44 bpw`, `10.63 GiB`), `DSpark` slowed decode `-21%` to `-42%` because verifying 3–4 draft tokens unioned large 3.44-bit experts across DDR4. On **Neutrino-2 (`1.34 bpw` trellis experts + `opt-10-small-batches.patch`'s `mul_mat_id_tb_few` and `inkling2_nf_{2,3,4}` shaders)**, each expert is **2.6× smaller** and decoded once for multiple tokens:
@@ -67,11 +67,11 @@ In Part 1 (`IQ3_S` `3.44 bpw`, `10.63 GiB`), `DSpark` slowed decode `-21%` to `-
 
 ### D. Long-Context KV Cache on DDR4 (`K8/V8` Beats `F16` at Depth 8K) & Re-Applying Part 1 Wins
 - **KV Cache Sweep (`llama-bench`, `-ub 512`, `-fa 1`):**
-  - Depth `0`: `q8_0/q4_1` = `77.81 / 14.60 t/s` | **`q8_0/q8_0` = `78.81 / 14.73 t/s`** | `f16/f16` = `79.22 / 14.90 t/s`
-  - **Depth `8,192` (`tg64 @ d8192`):** **`q8_0/q8_0` = `12.68 ± 0.03 t/s`** vs. `f16/f16` = `11.98 ± 0.03 t/s` (**`+5.8%`** faster on DDR4, half the KV bandwidth, full 8-bit Value precision). Because 20 of 24 physical layers use Sliding-Window Attention (`SWA=1024`), full native **`131,072` (128K)** `K8/V8` context fits comfortably in unified memory.
-- **Re-applying Part 1 Wins (`neutrino2-vega7-addon.patch`):**
+  - Depth `0` (`main` `8269598`): **`q8_0/q8_0` = `78.70 / 15.08 t/s`** | `f16/f16` = `78.87 / 15.25 t/s`
+  - **Depth `8,192` (`tg64 @ d8192`):** **`q8_0/q8_0` = `12.96 ± 0.01 t/s`** (up from `12.68` pre-`opt-11`, beating `f16/f16`'s `11.98 t/s` on DDR4 at half the KV bandwidth and full 8-bit Value precision). Because 20 of 24 physical layers use Sliding-Window Attention (`SWA=1024`), full native **`131,072` (128K)** `K8/V8` context fits comfortably in unified memory.
+- **Optional Part 1 Speedups (`neutrino2-vega7-addon.patch` on top of `main` `8269598`):**
   1. Backported `unslothai#447` AVX2+FMA `expf4` 201K-vocab softmax (`llama-sampler.cpp`) — zero accuracy risk, trims CPU sampling latency across all 200,058 tokens.
-  2. Ported Stage 7 recurrent-only `INK_MOE_TOP_K=6` (`INK_MOE_RECURRENT_ONLY=1`, `INK_MOE_MAX_TOKENS=4` so it covers both single-token decode and `n-max=2` draft verification) — boosted plain `tg64` from `14.73 → 15.65 t/s` (+6.2%) and live AIME draft decode from `20.59 → 22.49 t/s` (+9.2%).
+  2. Ported Stage 7 recurrent-only `INK_MOE_TOP_K=6` (`INK_MOE_RECURRENT_ONLY=1`, `INK_MOE_MAX_TOKENS=4` so it covers both single-token decode and `n-max=2` draft verification) — boosted plain `K8/V8` `tg64` from `15.08 → 16.07 ± 0.01 t/s` (`+6.6%`) and live Python code draft decode to **`20.96 t/s`** (`76.4%` acc) and AIME math to **`22.49 t/s`**.
   3. Tested `GGML_VK_MAX_NODES_PER_SUBMIT` (`100`: `14.69` / **`400`: `14.72`** / `800`: `14.67` t/s) — `400` was the sweet spot on 7-CU Vega 7.
 - **Unified Memory Headroom Unlocked:** Shrinking the model from `10.63 → 5.10 GiB` freed `~5.5 GiB` of GTT/RAM. On a 32 GB APU, the entire stack — `Neutrino-2` (`4.86 GiB`) + `Draft` (`0.24 GiB`) + `mmproj` Vision (`0.61 GiB`) + full `131K K8/V8` KV + a persistent Vulkan `whisper-server` (`large-v3-turbo-q5_0`, `-nf`, `~3.3 s` warm vs. `27 s` CPU) — fits in **`11.3 GiB` / `26.0 GiB` GTT** (still `1.7 GiB` *less* GTT than `IQ3_S` alone!), leaving room in system RAM for a CPU `bge-m3` embedding sidecar (`~210 MiB` RSS, `0 MiB` GPU) and RAM-backed `/dev/shm` `SCKP` prompt checkpoints.
 - **Jinja Template Note for `SCKP` Caching:** Neutrino-2's embedded `chat_template` emits `tool_declare<|content_xml|>` *before* the system message when native OpenAI `tools` are passed (allowing zero-cost native grammar-constrained tool calling baked straight into a saved slot checkpoint!), and prepends a default identity unless `"neutrino"` appears in the system prompt. Keep `--reasoning-effort low` constant and vary `reasoning_budget` (`0` / `64` / `160` / `256` / `-1`) rather than toggling `enable_thinking: false`, which changes `Thinking effort level: 0.2 → 0` and evicts `shortconv` cache.
@@ -83,13 +83,16 @@ In Part 1 (`IQ3_S` `3.44 bpw`, `10.63 GiB`), `DSpark` slowed decode `-21%` to `-
 git clone --branch v1.1.1 --depth 1 https://github.com/ggml-org/llama.cpp.git llama.cpp-v1.1.1
 git clone https://github.com/danslo/neutrino2-vulkan.git
 
-# 2. Apply danslo's 12 patches in order, then our tiny Vega 7 / Zen 3 delta patch
+# 2. Apply danslo's 15 upstream patches in order (Vega 7 works out of the box via emulated-dot-product.patch!)
 cd llama.cpp-v1.1.1
 for p in llama.cpp-neutrino2 opt-1-merged-ops opt-2-expert-shader opt-3-native-bits \
          opt-4-merged-bias opt-5-decoder opt-6-control-gates opt-7-parallel-attention \
-         opt-8-cache-lines opt-9-submissions opt-10-small-batches draft-head; do
+         opt-8-cache-lines opt-9-submissions opt-10-small-batches opt-11-split-tiles \
+         opt-12-fewer-waits emulated-dot-product draft-head; do
     git apply "../neutrino2-vulkan/patches/${p}.patch"
 done
+
+# (Optional) Apply our 3-file Zen 3 #447 AVX2 softmax + env-gated recurrent Top-K=6 add-on:
 git apply /path/to/neutrino2-vega7-addon.patch
 
 # 3. Build with Vulkan + native Zen 3
@@ -389,7 +392,7 @@ diff --git a/src/models/inkling2-loop.cpp b/src/models/inkling2-loop.cpp
 
 ## 10. Credits & Acknowledgements
 - **Fermion Research** for releasing [**Neutrino-2**](https://huggingface.co/FermionResearch/Neutrino-2) and [**Neutrino-2-Draft**](https://huggingface.co/FermionResearch/Neutrino-2-Draft) (QAT 1.34-bit trellis compression and speculative draft head; weights licensed under the Fermion Community License 1.1).
-- **Daniel Oliveira (`danslo`)** for [**`danslo/neutrino2-vulkan`**](https://github.com/danslo/neutrino2-vulkan) (MIT License) — all 12 AMD Vulkan patches, fused Inkling shaders, and GGUF converter that made Part 2 possible.
+- **Daniel Oliveira (`danslo`)** for [**`danslo/neutrino2-vulkan`**](https://github.com/danslo/neutrino2-vulkan) (MIT License) — all 15 AMD Vulkan patches (including `opt-11-split-tiles`, `opt-12-fewer-waits`, and `emulated-dot-product`), fused Inkling shaders, and GGUF converter that made Part 2 possible.
 - **Thinking Machines Lab** for releasing the open-weights **Inkling 2 Mini** looped Mixture-of-Experts checkpoint.
 - **Unsloth (`unslothai/llama.cpp`)** & **ggml-org (`ggml-org/llama.cpp`)** for the `inkling2_loop` dual-layout support, PR `#386` deduplicated block stacks, PR `#399` CPU `q8_0` banded attention, PR `#447` AVX2+FMA 4-way vectorized 201K-vocab `expf4` sampler (also backported in `neutrino2-vega7-addon.patch`), PR `#459`, and PR `#32773`.
 - **`vengeful180-dot`** (`llama.cpp-inkling`) for the 9 custom GLSL Vulkan compute shaders (`REL_MASK`, `DEPTH_MIX`, `LOOP_DOWN`, `LOOP_GATE`, `CONV_STEP`, `CLIP_NORM`, `SITU`, `pool1d_rows`, `mul_mat_vec_nvfp4`) and strided Vulkan `SCALE` / `MUL_MAT_ID_SCALED` fusion used in Part 1.

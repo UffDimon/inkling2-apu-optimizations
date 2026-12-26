@@ -1,91 +1,17 @@
 # SPDX-License-Identifier: MIT
-# Standalone delta patch applying on top of ggml-org/llama.cpp v1.1.1 + danslo/neutrino2-vulkan (12 patches).
-# Contains:
-#   1. AMD Vega / GCN5 (RADV) shader_integer_dot_support unlock (ggml-vulkan-types.h, ggml-vulkan.cpp)
-#   2. Env-gated recurrent-only MoE tail-expert pruning (src/llama-graph.cpp, src/models/inkling2.cpp)
+# Optional Zen 3 / APU add-on delta patch applying cleanly on top of:
+#   ggml-org/llama.cpp v1.1.1 + danslo/neutrino2-vulkan main (all 15 patches, incl. opt-11, opt-12, emulated-dot-product.patch).
+#
+# Note: The AMD Vega 7 / GCN5 integer-dot unlock was merged upstream into danslo/neutrino2-vulkan
+# as emulated-dot-product.patch (PR #7), so this patch contains ONLY the two optional CPU/MoE speedups:
+#   1. Env-gated recurrent-only MoE tail-expert pruning (src/llama-graph.cpp, src/models/inkling2.cpp)
 #      Env vars (disabled by default when unset):
 #        INK_MOE_TOP_K=6            (set 8 or 0 to disable)
 #        INK_MOE_RECURRENT_ONLY=1   (prune only Passes 1 & 2; keep 8/128 on Prelude/Pass 0/Coda)
 #        INK_MOE_MAX_TOKENS=4       (apply to single-token decode + draft verification batches <= 4)
-#   3. AVX2+FMA 4-way expf4 vectorized 201K-vocab softmax (src/llama-sampler.cpp)
+#   2. AVX2+FMA 4-way expf4 vectorized 201K-vocab softmax (src/llama-sampler.cpp)
 #      Adapted from unslothai/llama.cpp PR #447 (MIT License).
 
-diff --git a/ggml/src/ggml-vulkan/ggml-vulkan-types.h b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-index 85c4aef..cf6e32e 100644
---- a/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan-types.h
-@@ -791,6 +791,7 @@ struct vk_device_struct {
-     bool shader_64b_indexing;
- 
-     bool integer_dot_product;
-+    bool shader_integer_dot_support = false;
-     // Which 4x8 bit packed integer dot products are accelerated
-     bool integer_dot_signed {};
-     bool integer_dot_mixed {};
-diff --git a/ggml/src/ggml-vulkan/ggml-vulkan.cpp b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-index 80d850e..1834e4f 100644
---- a/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-+++ b/ggml/src/ggml-vulkan/ggml-vulkan.cpp
-@@ -4555,7 +4555,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
- #endif
- 
- #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
--    if (device->integer_dot_product) {
-+    if (device->shader_integer_dot_support) {
-         // For one vector the threads mostly wait for the matrix data, so the tiles of a row are read in parallel
-         const bool     tb_can_split = device->subgroup_require_full_support && device->subgroup_size <= 64;
-         const uint32_t tb_rows      = 64;
-@@ -4596,7 +4596,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
-     ggml_vk_create_pipeline(device, device->pipeline_inkling2_unsort, "inkling2_unsort", inkling2_unsort_len, inkling2_unsort_data, "main", 6, sizeof(vk_op_inkling2_push_constants), {256, 1, 1}, {}, 1, true);
- 
- #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
--    if (device->integer_dot_product) {
-+    if (device->shader_integer_dot_support) {
-         ggml_vk_create_pipeline(device, device->pipeline_inkling2_rot[0], "inkling2_rot", mul_mat_id_tb_rot_len, mul_mat_id_tb_rot_data, "main", 4, sizeof(vk_op_mul_mat_id_tb_rot_push_constants), {1, 1, 1}, {2304, 9, 128, 18}, 1, true);
-         ggml_vk_create_pipeline(device, device->pipeline_inkling2_rot[1], "inkling2_rot", mul_mat_id_tb_rot_len, mul_mat_id_tb_rot_data, "main", 4, sizeof(vk_op_mul_mat_id_tb_rot_push_constants), {1, 1, 1}, {3072, 3, 128, 24}, 1, true);
- 
-@@ -4970,6 +4970,7 @@ vk_device ggml_vk_get_device(size_t idx) {
-         bool internally_sync_support = false;
-         device->coopmat_support = false;
-         device->integer_dot_product = false;
-+        device->shader_integer_dot_support = false;
-         device->shader_64b_indexing = false;
-         bool bfloat16_support = false;
-         bool dot2_f16_support = false;
-@@ -5018,6 +5019,7 @@ vk_device ggml_vk_get_device(size_t idx) {
-             } else if (strcmp("VK_KHR_shader_integer_dot_product", properties.extensionName) == 0 &&
-                        !getenv("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT")) {
-                 device->integer_dot_product = true;
-+                device->shader_integer_dot_support = true;
- #endif
- #if defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
-             } else if (strcmp("VK_KHR_shader_bfloat16", properties.extensionName) == 0 &&
-@@ -5390,7 +5392,7 @@ vk_device ggml_vk_get_device(size_t idx) {
- 
-         VkPhysicalDeviceShaderIntegerDotProductFeaturesKHR shader_integer_dot_product_features {};
-         shader_integer_dot_product_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES_KHR;
--        if (device->integer_dot_product) {
-+        if (device->shader_integer_dot_support) {
-             last_struct->pNext = (VkBaseOutStructure *)&shader_integer_dot_product_features;
-             last_struct = (VkBaseOutStructure *)&shader_integer_dot_product_features;
-             device_extensions.push_back("VK_KHR_shader_integer_dot_product");
-@@ -5457,6 +5459,7 @@ vk_device ggml_vk_get_device(size_t idx) {
- 
-         vkGetPhysicalDeviceFeatures2(device->physical_device, &device_features2);
- 
-+        device->shader_integer_dot_support = device->shader_integer_dot_support && shader_integer_dot_product_features.shaderIntegerDotProduct;
-         device->device_fault = device->device_fault && fault_features.deviceFault;
- 
-         device->has_internally_synchronized_queues = internally_synchronized_queues_features.internallySynchronizedQueues;
-@@ -18596,7 +18599,7 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
-             return ggml_vk_inkling2_op_supported(device, op);
-         case GGML_OP_MUL_MAT_ID_TB:
-             {
--                if (!device->integer_dot_product || !device->pipeline_mul_mat_id_tb[0]) {
-+                if (!device->shader_integer_dot_support || !device->pipeline_mul_mat_id_tb[0]) {
-                     return false;
-                 }
-                 for (int i = 0; i < 8; ++i) {
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 index eb5872f..28ba3fe 100644
 --- a/src/llama-graph.cpp
