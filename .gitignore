@@ -1,0 +1,8 @@
+# Build & model working directory created by scripts/01-03
+work/
+*.gguf
+*.weights
+*.part
+__pycache__/
+*.pyc
+.venv/

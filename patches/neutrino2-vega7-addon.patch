@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: MIT
-# Optional Zen 3 / APU add-on delta patch applying cleanly on top of:
-#   ggml-org/llama.cpp v1.1.1 + danslo/neutrino2-vulkan main (all 15 patches, incl. opt-11, opt-12, emulated-dot-product.patch).
+# Optional Zen 3 / Vega APU add-on delta patch applying cleanly on top of:
+#   ggml-org/llama.cpp v1.1.1 (1579b02) + danslo/neutrino2-vulkan main (8269598, all 15 patches
+#   incl. opt-11-split-tiles, opt-12-fewer-waits, emulated-dot-product, and draft-head).
 #
-# Note: The AMD Vega 7 / GCN5 integer-dot unlock was merged upstream into danslo/neutrino2-vulkan
-# as emulated-dot-product.patch (PR #7), so this patch contains ONLY the two optional CPU/MoE speedups:
-#   1. Env-gated recurrent-only MoE tail-expert pruning (src/llama-graph.cpp, src/models/inkling2.cpp)
-#      Env vars (disabled by default when unset):
-#        INK_MOE_TOP_K=6            (set 8 or 0 to disable)
-#        INK_MOE_RECURRENT_ONLY=1   (prune only Passes 1 & 2; keep 8/128 on Prelude/Pass 0/Coda)
-#        INK_MOE_MAX_TOKENS=4       (apply to single-token decode + draft verification batches <= 4)
+# Contains ONLY two optional CPU/MoE speedups (zero upstream danslo code redistributed):
+#   1. Env-gated recurrent-only MoE tail-expert pruning with physical-layer exemption
+#      (src/llama-graph.cpp, src/models/inkling2.cpp).
+#      Env vars (disabled by default when INK_MOE_TOP_K is unset or 0):
+#        INK_MOE_TOP_K=6               (set 8 or 0 to disable)
+#        INK_MOE_RECURRENT_ONLY=1      (prune only Passes 1 & 2; keep 8/128 on Prelude/Pass 0/Coda)
+#        INK_MOE_MAX_TOKENS=4          (apply to single-token decode + draft verification batches <= 4)
+#        INK_MOE_EXEMPT_LAYERS=9,11,17 (comma-separated PHYSICAL layer indices ip to keep at full K=8;
+#                                       11 and 17 are the only two Global Full Attention layers inside
+#                                       the recurrent loop [6..17], and 9 is the sensitive SWA hub)
 #   2. AVX2+FMA 4-way expf4 vectorized 201K-vocab softmax (src/llama-sampler.cpp)
 #      Adapted from unslothai/llama.cpp PR #447 (MIT License).
 
@@ -189,10 +193,10 @@ index d8cd441..ec27ad6 100644
          float p = expf(cur_p->data[i].logit - max_l);
          cur_p->data[i].p = p;
 diff --git a/src/models/inkling2.cpp b/src/models/inkling2.cpp
-index 4f4c8c9..61d4c4c 100644
+index 4f4c8c9..7b9c210 100644
 --- a/src/models/inkling2.cpp
 +++ b/src/models/inkling2.cpp
-@@ -600,7 +600,27 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
+@@ -600,7 +600,54 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
              layer.ffn_down_exps,
              layer.ffn_exp_probs_b,
              hparams.n_expert,
@@ -210,10 +214,37 @@ index 4f4c8c9..61d4c4c 100644
 +                    const char * env = getenv("INK_MOE_RECURRENT_ONLY");
 +                    return !env || std::atoi(env) != 0;
 +                }();
++                static const uint64_t exempt_mask = []() {
++                    uint64_t mask = 0;
++                    const char * env = getenv("INK_MOE_EXEMPT_LAYERS");
++                    if (!env) {
++                        return mask;
++                    }
++                    const char * p = env;
++                    while (*p) {
++                        while (*p == ',' || *p == ' ' || *p == '\t') {
++                            ++p;
++                        }
++                        if (!*p) {
++                            break;
++                        }
++                        char * end = nullptr;
++                        unsigned long v = std::strtoul(p, &end, 10);
++                        if (end == p) {
++                            break;
++                        }
++                        if (v < 64) {
++                            mask |= (1ULL << v);
++                        }
++                        p = end;
++                    }
++                    return mask;
++                }();
 +                const uint32_t def_k = hparams.n_expert_used(il);
 +                if (top_k_override > 0 && top_k_override < def_k &&
 +                    (max_tokens <= 0 || n_tokens <= max_tokens) &&
-+                    (!recurrent_only || messages != nullptr)) {
++                    (!recurrent_only || messages != nullptr) &&
++                    (ip < 0 || ip >= 64 || (exempt_mask & (1ULL << ip)) == 0)) {
 +                    return top_k_override;
 +                }
 +                return def_k;
