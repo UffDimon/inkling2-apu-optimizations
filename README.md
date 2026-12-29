@@ -4,7 +4,7 @@ Run **Fermion Research's Neutrino-2** (a 4.86 GB QAT-compressed version of Think
 
 > [!IMPORTANT]
 > **Hobbyist / Run-At-Your-Own-Risk Disclaimer:**
-> I am a homelab hobbyist, not a full-time C++ developer. These scripts, patches, and benchmarks were built and verified iteratively with AI coding assistants on my own 35W AMD Ryzen 5 PRO 5600GE HTPC running CachyOS (Arch Linux). Everything is shared **as-is** in case other Mini-PC owners want to try it out — **please do not expect active tech support**, though forks and PRs are welcome.
+> I am a homelab hobbyist, not a full-time C++ developer. These scripts, patches, and benchmarks were built and verified iteratively with AI coding assistants on my own 35W AMD Ryzen 5 PRO 5600GE running CachyOS (Arch Linux). Everything is shared **as-is** in case other Mini-PC owners want to try it out — **please do not expect active tech support**, though forks and PRs are welcome.
 >
 > **Linux Only (Arch / CachyOS tested):** Not tested on Windows or macOS. **Zero weights or binaries are hosted here** — scripts download directly from upstream GitHub / Hugging Face under their respective licenses.
 
