@@ -215,6 +215,21 @@ Measured via `/sys/class/drm/card*/device/mem_info_gtt_used` and `/proc/<pid>/st
 4. **Preserve `shortconv` + `SCKP` prefix stability:** Keep `--reasoning-effort low` constant (vary `reasoning_budget` instead of toggling `enable_thinking: false`, which changes `Thinking effort level: 0.2 → 0` at token ~15 and evicts `shortconv` cache). Include `"Neutrino-2"` in custom system prompts so the Jinja template does not prepend `default_identity`. In any custom proxy implementing keyed RAM `SCKP` caching, keep per-request cache keys in request-local stack variables (never shared globals that background `/slots` health polls can pop mid-generation).
 5. **Automated benchmarking on non-English locales:** Pass `LC_ALL=C` and `llama-bench -o json` (European locales emit comma decimals like `15,92 ± 0,02` that break regex parsers on markdown tables).
 
+### D. Cross-Architecture Verification: RDNA2 Radeon 680M on a 16 GB Laptop (`2026-12-30`)
+Tested end-to-end using `./scripts/01-build-engine.sh` and `./scripts/03-run-server.sh` (`16gb` auto-detected preset, `32K` `Q8_0` KV) on a **Lenovo Yoga 7 16ARP8** (**Ryzen 7 7735U**, 8C/16T Zen 3+, **Radeon 680M** `RADV REMBRANDT` 12 RDNA2 CUs, native hardware `dp4a` [`integerDotProduct4x8BitPackedSignedAccelerated=true`], **16 GB soldered `LPDDR5-6400`**, CachyOS Linux, Mesa `26.3.3`, AC power, `vm.swappiness=10`, **zero bootloader / GTT edits**):
+
+- **Real 16 GB Laptop Footprint (`32K` + Draft):** `VmRSS = 0.34 GiB`, `VRAM +1.69 GiB` (`1.97/2.00`), `GTT +4.78 GiB` (`4.90/6.66`) = **`+6.47 GiB` combined GPU** — fits cleanly inside stock `8.66 GiB` (`2.0 + 6.66`) with **`6.31 GiB` OS RAM still free**.
+- **`llama-bench` (`-ngl 99 -t 8 -fa 1 -ctk q8_0 -ctv q8_0 -ub 512`, `MAX_NODES=400`):**
+  - `K=8` ref: **`273.19 t/s`** (`pp128`), **`312.53 t/s`** (`pp512`), **`32.45 t/s`** (`tg64@d0`)
+  - `K=6 exempt 9,11,17`: **`269.16 t/s`** (`pp128`), **`306.74 t/s`** (`pp512`), **`33.28 t/s`** (`tg64@d0`), **`24.93 t/s`** (`tg64@d8192`), **`26.04 t/s`** (`tg64@d16384`)
+  - **`GGML_VK_MAX_NODES_PER_SUBMIT=400` vs. `800`:** `400` outperformed `800` on RDNA2 too (`306.74` vs `275.87 pp512` [`+11.2%`]; `33.28` vs `30.58 tg64` [`+8.8%`]).
+- **Live Multi-Domain Decode & `draft-dspark` `n-max` Sweep (`21–25W` sustained STAPM `PPT`, `75–84°C`, `~1780 MHz`):**
+  - **`n-max=2` (winner across all domains):** Prose **`25.49 t/s`** (`37.7%` acc), C89 **`28.95 t/s`** (`56.2%`), Python **`33.41 t/s`** (`73.9%`, `PY_AST_OK`), Math **`37.21 t/s`** (`80.7%`, exact).
+  - **`n-max=3`:** Prose `24.32 t/s` (`33.3%`), Python `32.41 t/s` (`59.6%`), Math `37.19 t/s` (`70.8%`).
+  - **`n-max=4`:** Prose `19.82 t/s` (`23.9%`), Python `27.38 t/s` (`44.8%`), Math `36.19 t/s` (`66.1%`).
+  - **20.8K NIAH (`20,830` tok, 4 needles):** **`4/4` (100%)** — **`189.38 t/s` prompt prefill** (`110s` for `20.8K` tokens at `20.8W` avg `PPT` / `1614 MHz`), **`23.79 t/s` decode** (`66.5%` draft acc).
+- **Packaging insight:** `llama.cpp v1.1.1`'s `ggml-vulkan/CMakeLists.txt` requires `SPIRV-Headers` (`spirv-headers` on Arch/CachyOS), now checked explicitly in `01-build-engine.sh`.
+
 ---
 
 ## 7. Historical Archive — Part 1 (Stages 1–8: Original `Inkling 2 Mini` `GSQ-RCO-IQ3_S`)

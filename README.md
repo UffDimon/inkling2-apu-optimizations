@@ -25,7 +25,7 @@ Verified on **Ryzen 5 PRO 5600GE (Vega 7, 35W, 2×16 GB Dual-Rank DDR4-3200, Mes
 
 - **Primary target (`gfx90c`, Vega 6/7/8):** Ryzen **4000 / 5000 / 7x30** desktop & mobile APUs (`G`, `GE`, `U`, `H` series — e.g., Beelink SER5, Lenovo ThinkCentre M75q Tiny, GMKtec M5, and budget Ryzen ThinkPads/laptops).
 - **Older Vega (`gfx902`):** Ryzen **2000 / 3000** APUs (`2400G`, `3200G`, `3400G`, `3500U`, `3700U`) — same GCN5 Mesa RADV family, lower clocks/bandwidth.
-- **Newer RDNA2 / RDNA3 APUs (`680M`, `780M`, `890M`, Strix Halo):** Pure Mesa RADV Vulkan — works faster, just not personally tested here.
+- **Newer RDNA2 / RDNA3 APUs (`680M`, `780M`, `890M`, Strix Halo):** Pure Mesa RADV Vulkan with hardware `dp4a` — **verified on Radeon 680M** (`Ryzen 7 7735U`, 16 GB `LPDDR5-6400` laptop, Mesa `26.3.3`) at **`33.3 t/s` plain / `25.5–37.2 t/s` live draft / `307 t/s` prefill** (`21–25W` sustained `PPT`); `780M`/`890M`/Strix Halo will run faster still.
 
 **Estimated GCN5 Vega range (dual-channel RAM, anchored to our measured 5600GE):**
 - **Low end** *(15W `DDR4-2400/2666`, Vega 6 / `gfx902`)*: `~9–12 t/s` plain (`~10–15 t/s` with draft, `~35–55 t/s` prefill)
@@ -34,15 +34,17 @@ Verified on **Ryzen 5 PRO 5600GE (Vega 7, 35W, 2×16 GB Dual-Rank DDR4-3200, Mes
 
 ---
 
-## Verified Speed & Memory Presets (35W Ryzen 5 5600GE / Vega 7)
+## Verified Speed & Memory Presets (Vega 7 Mini-PC & RDNA2 680M Laptop)
 
-| Preset | System RAM | Context (`Q8_0` KV) | Components | GPU GTT Added | Plain `tg64` | Live Decode (`draft-dspark`) | Deep Recall (NIAH) |
+| Hardware & Preset | System RAM | Context (`Q8_0` KV) | Components | GPU Mem Added | Plain `tg64` | Live Decode (`draft-dspark`) | Deep Recall (NIAH) |
 | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: |
-| **`16gb` (text)** | 16 GB | `32,768` | Packed + Draft | **`+6.30 GiB`** | `15.9 t/s` | `16.0–21.1 t/s` | `4/4` @ 16K (`15.2 t/s`) |
-| **`16gb` (+ vision)** | 16 GB | `32,768` | Packed + Draft + `mmproj` | **`+7.10 GiB`** | `15.9 t/s` | `16.0–21.1 t/s` (`20.9` Vision) | `8/8` @ 32K (`12.4 t/s`) |
-| **`32gb` (full)** | 32 GB+ | `131,072` | Packed + Draft + `mmproj` | **`+8.97 GiB`** | `15.9 t/s` | `16.0–21.1 t/s` (`20.9` Vision) | `8/8` @ 32K (`12.4 t/s`) |
+| **Vega 7 `16gb` (text)** *(35W 5600GE)* | 16 GB | `32,768` | Packed + Draft | **`+6.30 GiB`** | `15.9 t/s` | `16.0–21.1 t/s` | `4/4` @ 16K (`15.2 t/s`) |
+| **Vega 7 `16gb` (+ vision)** *(35W 5600GE)* | 16 GB | `32,768` | Packed + Draft + `mmproj` | **`+7.10 GiB`** | `15.9 t/s` | `16.0–21.1 t/s` (`20.9` Vision) | `8/8` @ 32K (`12.4 t/s`) |
+| **Vega 7 `32gb` (full)** *(35W 5600GE)* | 32 GB+ | `131,072` | Packed + Draft + `mmproj` | **`+8.97 GiB`** | `15.9 t/s` | `16.0–21.1 t/s` (`20.9` Vision) | `8/8` @ 32K (`12.4 t/s`) |
+| **RDNA2 680M `16gb` (text)** *(7735U laptop)* | **16 GB** | `32,768` | Packed + Draft | **`+6.47 GiB`** *(no reboot)* | **`33.3 t/s`** | **`25.5–37.2 t/s`** | **`4/4` @ 20.8K (`23.8 t/s`, `189 pp`)** |
 
-*Live decode with `draft-dspark` (`n-max=2`): `16.0 t/s` prose (`47%` acc), `17.5 t/s` C89 (`64%`), `19.9 t/s` Python (`82%`), `21.1 t/s` math (`79%`), `20.9 t/s` Vision (`mmproj`). Prompt prefill: `67.2 t/s` (`pp128`) / `78.4 t/s` (`pp512`).*
+*Vega 7 (`5600GE`, DDR4-3200, `28–32W` PPT): `16.0 t/s` prose (`47%` acc), `17.5 t/s` C89 (`64%`), `19.9 t/s` Python (`82%`), `21.1 t/s` math (`79%`), `20.9 t/s` Vision; prefill `67.2 t/s` (`pp128`) / `78.4 t/s` (`pp512`).*
+*RDNA2 680M (`7735U`, 16 GB LPDDR5-6400, `21–25W` sustained PPT): `25.5 t/s` prose, `29.0 t/s` C89, `33.4 t/s` Python, `37.2 t/s` math; prefill `269.2 t/s` (`pp128`) / `306.7 t/s` (`pp512`). Ran on stock `2 GiB` VRAM + `6.66 GiB` GTT (`6.31 GiB` OS RAM still free).*
 
 ---
 
@@ -52,9 +54,9 @@ Verified on **Ryzen 5 PRO 5600GE (Vega 7, 35W, 2×16 GB Dual-Rank DDR4-3200, Mes
 
 1. Install build tools and Vulkan RADV:
    ```bash
-   sudo pacman -S --needed base-devel git cmake ninja shaderc vulkan-headers vulkan-icd-loader vulkan-radeon curl python
+   sudo pacman -S --needed base-devel git cmake ninja shaderc vulkan-headers spirv-headers vulkan-icd-loader vulkan-radeon curl python
    ```
-2. **Unlock GPU shared memory (GTT):** Linux defaults `amdgpu` GTT to 50% of RAM (only `~7.6 GiB` on a 16 GB Mini-PC — too tight once OS + model + KV load). Add the matching kernel parameters for your bootloader ([Arch Wiki: Kernel parameters](https://wiki.archlinux.org/title/Kernel_parameters)) and reboot:
+2. **Unlock GPU shared memory (GTT):** Linux defaults `amdgpu` GTT to 50% of OS RAM (so on a 16 GB Mini-PC with a 512 MB BIOS carve-out, combined VRAM + GTT is `~8.1 GiB`; on a 16 GB laptop with a 2 GiB BIOS carve-out, combined VRAM + GTT is `~8.66 GiB`, which actually fits the `16gb` text+draft preset without rebooting if you close heavy apps). For Vision, `131K` context, or comfortable multitasking, add the matching kernel parameters for your bootloader ([Arch Wiki: Kernel parameters](https://wiki.archlinux.org/title/Kernel_parameters)) and reboot:
 
    | System RAM | Recommended Kernel Parameters | Usable GPU GTT Pool |
    | :--- | :--- | :---: |

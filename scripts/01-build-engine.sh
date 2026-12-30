@@ -48,10 +48,13 @@ done
 if [[ ! -f /usr/include/vulkan/vulkan.h ]]; then
     missing+=("vulkan-headers")
 fi
+if [[ ! -f /usr/share/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake && ! -f /usr/lib/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake && ! -f /usr/include/spirv/unified1/spirv.h ]]; then
+    missing+=("spirv-headers")
+fi
 if (( ${#missing[@]} > 0 )); then
     echo "Missing required tools/headers: ${missing[*]}" >&2
     echo "On Arch / CachyOS Linux, install them with:" >&2
-    echo "  sudo pacman -S --needed base-devel git cmake ninja shaderc vulkan-headers vulkan-icd-loader vulkan-radeon curl python" >&2
+    echo "  sudo pacman -S --needed base-devel git cmake ninja shaderc vulkan-headers spirv-headers vulkan-icd-loader vulkan-radeon curl python" >&2
     exit 1
 fi
 

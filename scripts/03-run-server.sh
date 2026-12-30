@@ -99,15 +99,24 @@ if [[ -z "$CTX" ]]; then
     esac
 fi
 
-# Friendly non-fatal check of Linux amdgpu GTT pool size
+# Friendly non-fatal check of combined Linux amdgpu GPU pool (BIOS VRAM + GTT)
 GTT_PATH="$(ls /sys/class/drm/card*/device/mem_info_gtt_total 2>/dev/null | head -n 1 || true)"
+GPU_POOL_STR=""
 if [[ -n "$GTT_PATH" ]]; then
+    DEV_DIR="$(dirname "$GTT_PATH")"
     GTT_BYTES="$(cat "$GTT_PATH")"
-    GTT_GIB="$(( GTT_BYTES / 1073741824 ))"
-    NEED_GIB=8
-    [[ "$PRESET" == "32gb" ]] && NEED_GIB=11
-    if (( GTT_GIB < NEED_GIB )); then
-        echo "WARNING: Detected amdgpu GTT pool is only ${GTT_GIB} GiB (recommend >= ${NEED_GIB} GiB for preset '$PRESET')." >&2
+    VRAM_BYTES=0
+    [[ -f "$DEV_DIR/mem_info_vram_total" ]] && VRAM_BYTES="$(cat "$DEV_DIR/mem_info_vram_total")"
+    TOTAL_MIB="$(( (GTT_BYTES + VRAM_BYTES) / 1048576 ))"
+    GTT_GIB="$(awk -v b="$GTT_BYTES" 'BEGIN {printf "%.1f", b/1073741824}')"
+    VRAM_GIB="$(awk -v b="$VRAM_BYTES" 'BEGIN {printf "%.1f", b/1073741824}')"
+    TOTAL_GIB="$(awk -v b="$((GTT_BYTES + VRAM_BYTES))" 'BEGIN {printf "%.1f", b/1073741824}')"
+    GPU_POOL_STR="${TOTAL_GIB} GiB (${VRAM_GIB} VRAM + ${GTT_GIB} GTT)"
+    NEED_MIB=8192
+    [[ "$PRESET" == "32gb" ]] && NEED_MIB=11264
+    if (( TOTAL_MIB < NEED_MIB )); then
+        NEED_GIB="$(( NEED_MIB / 1024 ))"
+        echo "WARNING: Detected combined amdgpu pool is ${GPU_POOL_STR} (recommend >= ${NEED_GIB} GiB for preset '$PRESET')." >&2
         echo "         See README.md Step 0 to increase amdgpu.gttsize / ttm.pages_limit on your kernel command line." >&2
     fi
 fi
@@ -166,8 +175,9 @@ fi
 
 CMD+=("${EXTRA_ARGS[@]}")
 
-echo "==> Starting Neutrino-2 on Vega Vulkan"
+echo "==> Starting Neutrino-2 on AMD Vulkan"
 echo "    RAM detected : ${MEM_GIB} GiB | Preset: ${PRESET} | Context: ${CTX} (Q8_0 KV)"
+[[ -n "$GPU_POOL_STR" ]] && echo "    AMD GPU pool : ${GPU_POOL_STR}"
 echo "    CPU threads  : ${THREADS} physical cores | MoE Top-K: ${INK_MOE_TOP_K} (exempt: ${INK_MOE_EXEMPT_LAYERS:-none})"
 echo "    WebUI & API  : http://${HOST}:${PORT}/"
 echo ""
