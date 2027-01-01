@@ -118,11 +118,17 @@ def apply_prefixes_and_guards(raw_body: bytes) -> tuple[bytes, dict]:
 
     has_tools = bool(data.get("tools"))
     has_schema = bool(data.get("response_format"))
+    is_tool_followup = bool(msgs) and isinstance(msgs[-1], dict) and msgs[-1].get("role") == "tool"
 
     # Rescue reasoning_budget=0 when tools or structured schemas are active
     # (prevents empty <|content_thinking|> tag loops and announced-but-uncalled tools)
     if isinstance(budget, int) and budget <= 0 and (has_tools or has_schema):
         budget = 64
+
+    # Give role="tool" synthesis turns >= 160 thinking tokens so large multi-tool JSON
+    # payloads do not exhaust a tight budget inside <|content_thinking|> and emit blank text
+    if is_tool_followup and isinstance(budget, int) and 0 <= budget < 160:
+        budget = 160
 
     # Cross-turn 3-strike identical tool-call circuit breaker (HF #18)
     if has_tools and data.get("tool_choice") != "none":
@@ -286,13 +292,17 @@ def make_handler(up_host: str, up_port: int):
                 ans = (msg.get("content") or "").strip()
                 rc = (msg.get("reasoning_content") or "").strip()
                 ans_clean = CONTROL_TAG_RE.sub("", ans).strip()
+                has_tc = bool(msg.get("tool_calls"))
                 tag_loop = bool(ans) and not ans_clean and bool(CONTROL_TAG_RE.search(ans))
-                reason_loop = (not ans_clean) and bool(rc) and detect_repetition_loop(rc)
-                if tag_loop or reason_loop:
+                reason_loop = (not ans_clean) and (not has_tc) and bool(rc) and detect_repetition_loop(rc)
+                empty_after_think = (not ans_clean) and (not has_tc) and bool(rc)
+                if tag_loop or reason_loop or empty_after_think:
                     retry = json.loads(body.decode("utf-8"))
                     retry["stream"] = False
                     retry["reasoning_budget"] = 64
                     retry["reasoning_budget_tokens"] = 64
+                    if empty_after_think and retry.get("tools"):
+                        retry["tool_choice"] = "none"
                     rbytes = json.dumps(retry).encode("utf-8")
                     rh = dict(headers)
                     rh["Content-Length"] = str(len(rbytes))
