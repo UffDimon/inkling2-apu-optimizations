@@ -49,28 +49,49 @@ jobs:
       - name: Build Neutrino-2 v2 Windows Vulkan Engine
         shell: pwsh
         run: |
-          .\windows\01-build-windows.ps1
+          $workDir = Join-Path $env:RUNNER_TEMP "n2w"
+          .\windows\01-build-windows.ps1 -WorkDir $workDir
 
       - name: Run BasinKV C++ Unit-Test Gate (test-basin-kv.exe)
         shell: pwsh
         run: |
-          $bin = Join-Path $PWD "work\llama.cpp-v1.1.1\build-vk\bin\test-basin-kv.exe"
+          $workDir = Join-Path $env:RUNNER_TEMP "n2w"
+          $bin = Join-Path $workDir "llama.cpp-v1.1.1\build-vk\bin\test-basin-kv.exe"
           if (-not (Test-Path $bin)) {
-            $bin = Join-Path $PWD "work\llama.cpp-v1.1.1\build-vk\bin\Release\test-basin-kv.exe"
+            $bin = Join-Path $workDir "llama.cpp-v1.1.1\build-vk\bin\Release\test-basin-kv.exe"
           }
           & $bin
           if ($LASTEXITCODE -ne 0) { throw "test-basin-kv.exe failed!" }
 
+      - name: Verify Standalone DLL Imports (dumpbin)
+        shell: pwsh
+        run: |
+          $workDir = Join-Path $env:RUNNER_TEMP "n2w"
+          $bin = Join-Path $workDir "llama.cpp-v1.1.1\build-vk\bin\llama-server.exe"
+          if (-not (Test-Path $bin)) {
+            $bin = Join-Path $workDir "llama.cpp-v1.1.1\build-vk\bin\Release\llama-server.exe"
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          $deps = cmd.exe /c "`"$vcvars`" >nul && dumpbin /dependents `"$bin`""
+          $deps | ForEach-Object { Write-Host $_ }
+          $bad = $deps | Where-Object { $_ -match "(?i)(libcrypto|libssl|vcomp)" }
+          if ($bad) {
+            throw "Non-standalone DLL dependency detected in llama-server.exe: $($bad -join ', ')"
+          }
+
       - name: Package Zero-Weight MIT Windows Vulkan Starter Zip
         shell: pwsh
         run: |
+          $workDir = Join-Path $env:RUNNER_TEMP "n2w"
           $pkgName = "Neutrino-2-v2-Windows-Vulkan-x64"
           $stage   = Join-Path $PWD "dist\$pkgName"
           $licDir  = Join-Path $stage "licenses"
           $srcDir  = Join-Path $stage "patches"
           New-Item -ItemType Directory -Force -Path $stage, $licDir, $srcDir | Out-Null
 
-          $binDir = Join-Path $PWD "work\llama.cpp-v1.1.1\build-vk\bin"
+          $binDir = Join-Path $workDir "llama.cpp-v1.1.1\build-vk\bin"
           if (-not (Test-Path (Join-Path $binDir "llama-server.exe"))) {
             $binDir = Join-Path $binDir "Release"
           }
@@ -88,9 +109,9 @@ jobs:
 
           # Include all required MIT notices (this repo, llama.cpp, danslo/neutrino2-vulkan, paul-cch/which-gguf)
           Copy-Item (Join-Path $PWD "LICENSE") -Destination (Join-Path $licDir "LICENSE-inkling2-apu-optimizations-MIT.txt")
-          Copy-Item (Join-Path $PWD "work\llama.cpp-v1.1.1\LICENSE") -Destination (Join-Path $licDir "LICENSE-llama.cpp-MIT.txt")
-          if (Test-Path (Join-Path $PWD "work\neutrino2-vulkan\LICENSE")) {
-            Copy-Item (Join-Path $PWD "work\neutrino2-vulkan\LICENSE") -Destination (Join-Path $licDir "LICENSE-neutrino2-vulkan-MIT.txt")
+          Copy-Item (Join-Path $workDir "llama.cpp-v1.1.1\LICENSE") -Destination (Join-Path $licDir "LICENSE-llama.cpp-MIT.txt")
+          if (Test-Path (Join-Path $workDir "neutrino2-vulkan\LICENSE")) {
+            Copy-Item (Join-Path $workDir "neutrino2-vulkan\LICENSE") -Destination (Join-Path $licDir "LICENSE-neutrino2-vulkan-MIT.txt")
           }
           @"
           MIT License

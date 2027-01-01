@@ -189,10 +189,15 @@ if ($ApplyV2Runtime) {
 
 $BuildDir = Join-Path $LlamaDir "build-vk"
 Write-Host "==> Configuring CMake (Static x64 + Vulkan + Portable AVX2/FMA + Release)..."
-# Note: MSVC /arch:AVX2 enables FMA3 instructions without defining __FMA__; /D__FMA__ activates paul-cch's AVX2 trellis/nf LUTs.
+# Disable OpenSSL & OpenMP so packaged .exe binaries are standalone (no external
+# libcrypto-3-x64.dll / libssl-3-x64.dll / vcomp140.dll dependency on user PCs).
+# GGML_AVX2 passes /arch:AVX2 + GGML_FMA on MSVC, activating paul-cch's AVX2 trellis/nf LUTs
+# while preserving CMake's default /DWIN32 /D_WINDOWS /EHsc flags.
 & cmake -S $LlamaDir -B $BuildDir -G Ninja `
     -DCMAKE_BUILD_TYPE=Release `
     -DBUILD_SHARED_LIBS=OFF `
+    -DLLAMA_OPENSSL=OFF `
+    -DGGML_OPENMP=OFF `
     -DGGML_VULKAN=ON `
     -DGGML_NATIVE=OFF `
     -DGGML_AVX=ON `
@@ -200,8 +205,7 @@ Write-Host "==> Configuring CMake (Static x64 + Vulkan + Portable AVX2/FMA + Rel
     -DGGML_FMA=ON `
     -DGGML_F16C=ON `
     -DGGML_BMI2=ON `
-    -DGGML_AVX512=OFF `
-    "-DCMAKE_CXX_FLAGS=/D__FMA__"
+    -DGGML_AVX512=OFF
 if ($LASTEXITCODE -ne 0) { throw "CMake configuration failed" }
 
 Write-Host "==> Building $($Targets -join ', ') (-j $Jobs)..."
