@@ -60,11 +60,16 @@ verified_metrics_v2:
     llama_bench_pp512_tps: 335.0
     llama_bench_tg64_d0_tps: 33.95
     mul_mat_id_tb_peak_tflops: 4.30
-    live_draft_prose_tps: 32.48        # 43.5% acceptance
-    live_draft_c89_tps: 50.76          # 87.9% acceptance (+75% vs v1 28.95)
-    live_draft_yaml_tps: 50.54         # 81.9% acceptance
-    live_draft_math_tps: 48.30         # 88.1% acceptance (+30% vs v1 37.21)
-    live_draft_temp06_tps: 46.83       # 73.5% acceptance
+    warm_soak_73c_matched_v1_vs_v2:
+      prose_t06_tps: "29.38 -> 30.10 (+2.4%, 38.7% acc)"
+      c89_from_scratch_t04_tps: "36.15 -> 36.04 (-0.3%, 65.4% acc)"
+      python_t04_tps: "37.72 -> 37.84 (+0.3%, 70.6% acc, PY_AST_OK)"
+      math_t00_tps: "40.96 -> 41.56 (+1.5%, 80.7% acc, EXACT)"
+    cool_burst_50c_refactor_t00:
+      prose_tps: 32.48                 # 43.5% acceptance
+      c89_refactor_tps: 50.76          # 87.9% acceptance
+      yaml_migration_tps: 50.54        # 81.9% acceptance (46.83 t/s @ temp=0.6)
+      math_tps: 48.30                  # 88.1% acceptance
     live_vision_mmproj_q8_0_tps: 39.90 # +6.45 GiB GPU delta (zero-reboot 16 GB fit)
     basin_kv_131k_niah: "4/4 @ 12,892 tok (W=4096, 6,765 MiB total GPU, 250.7 pp / 31.09 tg)"
   kld_gate_v2_vs_k8:
@@ -285,10 +290,12 @@ Preserved for developers/agents working on standard `IQ3_S` / dense `inkling2_lo
 In `danslo`'s `draft-head.patch`, stochastic (`temp > 0`) drafting already drew tokens inside the GPU graph (`draw()`) and exported the selected token ID + top-64 softmax probabilities in `t_h_nextn` (`130` floats/row), while greedy (`temp == 0`) drafting fell back to `backend_sampling = true`, causing `neutrino2-draft.cpp` to allocate, fill (`-INFINITY`), scatter (`ggml_set_rows`), and copy a **`200,058 × 3 × 4B = 2.40 MB` `t_logits` tensor** on every single 2-token draft round!
 
 - **v2 Fix:** For `has_markov_context` (`neutrino-2-draft.gguf`), greedy requests pass `[u = -1.0f, inv_temp = 1.0f]` into `draw()` (since `cdf >= u` is immediately true at `idx = 0`, it deterministically picks exact greedy argmax while still writing true `T=1.0` top-64 softmax probabilities into `row[2 + n_cand ..]`), set `backend_sampling = false` and `batch.add(..., false)`, and skip building `t_logits` altogether when `is_draft == true`.
-- **Verified End-to-End Speedup & 5-Arm `p_min` Sweep (Radeon 680M AC, equal thermals):**
-  - **`n_max=2, p_min=0` (default winner, `45.52 tok/s` 4-domain mean):** **C89 `50.76 tok/s`** (`87.9%` acc, exact `452/514` parity), **YAML `50.54 tok/s`** (`81.9%`, exact `290/354`), **Math `48.30 tok/s`** (`88.1%`), **Prose `32.48 tok/s`** (`43.5%`, exact `272/626`), **Stochastic `temp=0.6` `46.83 tok/s`** (`73.5%`).
-  - **`n_max=2, p0=0.45, pk=0.65`:** `41.53 tok/s` mean (`48.66` C89, `46.12` YAML, `41.53` Math, `29.80` Prose) — confidence gating hurts UMA APUs because `B=3` target verification reuses unpacked 1.34-bit weights for only `~1.18×` `B=1` cost (`INK_DRAFT_P0_MIN` / `INK_DRAFT_PK_MIN` / `--spec-draft-p-min` remain exposed for experiments).
-  - **`n_max=3, p0=0.45, pk=0.65`:** `40.47 tok/s` mean (`25.81` Prose drag).
+- **Verified Equal-Thermal & Cool-Burst Receipts (Radeon 680M AC):**
+  - **Matched warm-soak (`73–77°C` STAPM, identical Dec 30 prompts & fixed seed `42`):** Prose `t=0.6` `29.38 → 30.10 t/s` (`+2.4%`, exact `175/452` acc), Math `t=0.0` `40.96 → 41.56 t/s` (`+1.5%`, exact `242/300` acc), C89 `t=0.4` `36.15 → 36.04 t/s` (`-0.3%`), Python `t=0.4` `37.72 → 37.84 t/s` (`+0.3%`, `PY_AST_OK`). Consistent with eliminating `~0.5–1.0 ms/round` of `2.40 MB` `t_logits` copy overhead on `50 GB/s` LPDDR5 while exposing top-64 softmax probabilities for greedy gating.
+  - **Cool AC burst (`~50°C`, `31W` PPT) 5-arm `p_min` sweep (`t=0.0` refactors & math):**
+    - **`n_max=2, p_min=0` (default winner, `45.52 tok/s` 4-domain mean):** **C89 refactor `50.76 tok/s`** (`87.9%` acc), **YAML `50.54 tok/s`** (`81.9%`, `46.83 t/s` @ `t=0.6`), **Math `48.30 tok/s`** (`88.1%`), **Prose `32.48 tok/s`** (`43.5%`).
+    - **`n_max=2, p0=0.45, pk=0.65`:** `41.53 tok/s` mean (`48.66` C89, `46.12` YAML, `41.53` Math, `29.80` Prose) — confidence gating hurts UMA APUs because `B=3` target verification reuses unpacked 1.34-bit weights for only `~1.18×` `B=1` cost (`INK_DRAFT_P0_MIN` / `INK_DRAFT_PK_MIN` / `--spec-draft-p-min` remain exposed for experiments).
+    - **`n_max=3, p0=0.45, pk=0.65`:** `40.47 tok/s` mean (`25.81` Prose drag).
 - **Chained `ngram-mod` Cliff Fix:** Default `--spec-ngram-mod-n-max 8` produced `1 + 8 = 9` verification tokens, overflowing `GGML_VK_TB_GROUP_FEW = 8` (into the slower `NV=32` grouped pipeline) and `INK_MOE_MAX_TOKENS = 4` (reverting `K=6 → K=8`). Setting `--spec-ngram-mod-n-max 7` + `INK_MOE_MAX_TOKENS=8` gave **`+15.0%`** on structured YAML (`42.68 → 49.06 → 50.54 t/s`).
 
 ### B. Eliminating the `-23.6%` 10-Tool CPU EBNF Cliff (`common/parsers/inkling.cpp`)
