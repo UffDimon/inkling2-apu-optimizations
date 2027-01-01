@@ -1,0 +1,2039 @@
+diff --git a/common/arg.cpp b/common/arg.cpp
+index 7b9db42..59ada61 100644
+--- a/common/arg.cpp
++++ b/common/arg.cpp
+@@ -1685,6 +1685,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
+             params.swa_full = true;
+         }
+     ).set_env("LLAMA_ARG_SWA_FULL"));
++    add_opt(common_arg(
++        {"--basin-kv"}, "W",
++        "BasinKV bounded-VRAM hot window size for inkling2/inkling2_loop global KV cache (0 = disabled, e.g. 4096 or 8192)",
++        [](common_params & params, int value) {
++            params.basin_kv_window = value > 0 ? (uint32_t) value : 0;
++        }
++    ).set_env("LLAMA_ARG_BASIN_KV"));
++    add_opt(common_arg(
++        {"--basin-kv-refresh"}, "N",
++        "BasinKV decode refresh interval in tokens (default: 16)",
++        [](common_params & params, int value) {
++            params.basin_kv_refresh = value > 0 ? (uint32_t) value : 16;
++        }
++    ).set_env("LLAMA_ARG_BASIN_KV_REFRESH"));
+     add_opt(common_arg(
+         {"-ctxcp", "--ctx-checkpoints", "--swa-checkpoints"}, "N",
+         string_format("max number of context checkpoints to create per slot (default: %d)"
+diff --git a/common/common.cpp b/common/common.cpp
+index 9ea6b51..8879dca 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -1774,6 +1774,8 @@ struct llama_context_params common_context_params_to_llama(const common_params &
+     cparams.op_offload        = !params.no_op_offload;
+     cparams.swa_full          = params.swa_full;
+     cparams.kv_unified        = params.kv_unified;
++    cparams.basin_kv_window   = params.basin_kv_window;
++    cparams.basin_kv_refresh  = params.basin_kv_refresh;
+ 
+     cparams.type_k = params.cache_type_k;
+     cparams.type_v = params.cache_type_v;
+diff --git a/common/common.h b/common/common.h
+index e5f4fb2..954a5bb 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -600,6 +600,8 @@ struct common_params {
+     bool ctx_shift         = false; // context shift on infinite text generation
+     bool swa_full          = false; // use full-size SWA cache (https://github.com/ggml-org/llama.cpp/pull/13194#issuecomment-2868343055)
+     bool kv_unified        = false; // enable unified KV cache
++    uint32_t basin_kv_window  = 0;  // BasinKV hot VRAM window (0 = disabled)
++    uint32_t basin_kv_refresh = 16; // BasinKV decode refresh interval (tokens)
+ 
+     bool input_prefix_bos  = false; // prefix BOS to user inputs, preceding input_prefix
+     bool verbose_prompt    = false; // print prompt tokens before generation
+diff --git a/common/parsers/inkling.cpp b/common/parsers/inkling.cpp
+index 082bd86..5d5511c 100644
+--- a/common/parsers/inkling.cpp
++++ b/common/parsers/inkling.cpp
+@@ -1,5 +1,7 @@
+ #include "parsers.h"
+ 
++#include <cstdlib>
++
+ bool is_inkling_template(const std::string & src) {
+     return src.find("<|message_user|>") != std::string::npos &&
+            src.find("<|content_image|>") != std::string::npos;
+@@ -147,16 +149,31 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template &
+         auto body  = tool_body(p.string_content('"'));
+         auto next  = p.rule("tool-call", header + p.tool(name + tool_json + body));
+         auto more  = inputs.parallel_tool_calls ? p.zero_or_more(next) : p.eps();
+-        auto calls = header + name + p.trigger_rule("tool-calls", tool_json, body + more);
++        const char * eager_env = std::getenv("INK_EAGER_TOOL_GRAMMAR");
++        const bool lazy_tools = !(eager_env && eager_env[0] == '1') &&
++                                !has_response_format &&
++                                inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
++        auto calls = lazy_tools
++            ? header + name + p.trigger_rule("tool-calls", tool_json + body + more)
++            : header + name + p.trigger_rule("tool-calls", tool_json, body + more);
+ 
+         return blocks + p.optional(calls);
+     });
+ 
+     if (has_response_format || use_tools) {
+-        data.grammar_lazy = false;
++        const char * eager_env = std::getenv("INK_EAGER_TOOL_GRAMMAR");
++        const bool lazy_tools = !(eager_env && eager_env[0] == '1') &&
++                                !has_response_format &&
++                                inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO;
++        data.grammar_lazy = lazy_tools;
+         data.grammar      = build_grammar([&](const common_grammar_builder & builder) {
+             data.parser.build_grammar(builder, !has_response_format && inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO);
+         });
++        if (lazy_tools) {
++            data.grammar_triggers = {
++                { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, TOOL_JSON },
++            };
++        }
+     }
+ 
+     return data;
+diff --git a/common/sampling.cpp b/common/sampling.cpp
+index 078bfd9..3f58000 100644
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -523,17 +523,29 @@ void common_sampler_reset(struct common_sampler * gsmpl) {
+     gsmpl->reset();
+ }
+ 
++// A filter (e.g. XTC) can advance data within the logits vector. Snapshot
++// exactly the visible candidates, keeping selected relative to that window.
++static std::vector<llama_token_data> snapshot_candidates(const llama_token_data_array & view) {
++    if (!view.size) {
++        return {};
++    }
++    GGML_ASSERT(view.data != nullptr);
++    return {view.data, view.data + view.size};
++}
++
+ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+-    return new common_sampler {
++    auto * result = new common_sampler {
+         /* .params  = */ gsmpl->params,
+         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
+         /* .prev    = */ gsmpl->prev,
+-        /* .cur     = */ gsmpl->cur,
++        /* .cur     = */ snapshot_candidates(gsmpl->cur_p),
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
+     };
++    result->cur_p.data = result->cur.empty() ? nullptr : result->cur.data();
++    return result;
+ }
+ 
+ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+@@ -550,9 +562,9 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+ 
+     dst->params     = src->params;
+     dst->prev       = src->prev;
+-    dst->cur        = src->cur;
++    dst->cur        = snapshot_candidates(src->cur_p);
+     dst->cur_p      = src->cur_p;
+-    dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
++    dst->cur_p.data = dst->cur.empty() ? nullptr : dst->cur.data();
+     dst->rng        = src->rng;
+     dst->t_total_us = src->t_total_us;
+ }
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef..6cfcb3b 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1417,7 +1417,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+             const bool has_conf =
+                 llama_model_meta_val_str(model_dft, "dflash.has_confidence_head", buf, sizeof(buf)) < 0 ||
+                 std::strcmp(buf, "true") == 0;
+-            if (!has_conf) {
++            if (!has_conf && !has_markov_context) {
+                 throw std::runtime_error("DSpark draft has no confidence head: please set --spec-draft-p-min 0");
+             }
+         }
+@@ -1429,7 +1429,7 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
+         // the context state is read back from h_nextn at every injected row
+         init({
+             /* .n_draft_max      = */ sample_from_anchor ? block_size : block_size - 1,
+-            /* .backend_sampling = */ true,
++            /* .backend_sampling = */ !has_markov_context,
+             /* .dev_features     = */ true,
+             /* .nextn_masked     = */ !has_markov_context,
+         });
+@@ -1508,7 +1508,9 @@ public:
+                 draw_rng[seq_id].seed(dp.seed == LLAMA_DEFAULT_SEED ? std::random_device{}() : dp.seed ^ 0x85ebca6bu);
+             }
+ 
+-            common_sampler_reset(smpls[seq_id].get());
++            if (!has_markov_context) {
++                common_sampler_reset(smpls[seq_id].get());
++            }
+ 
+             const int32_t n = (int32_t) dp.pos0;
+ 
+@@ -1523,7 +1525,7 @@ public:
+             i_block_beg[seq_id] = batch.size();
+             n_block    [seq_id] = n_block_tokens;
+             for (int32_t i = 0; i < n_block_tokens; ++i) {
+-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
++                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !has_markov_context);
+                 if (state) {
+                     // reserved up front, so the views of the earlier tokens stay valid
+                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
+@@ -1537,6 +1539,10 @@ public:
+                             const float u = (float) std::uniform_real_distribution<double>(0.0, 1.0)(draw_rng[seq_id]);
+                             row[0] = std::min(u, std::nextafter(1.0f, 0.0f));
+                             row[1] = 1.0f / dp.temp;
++                        } else {
++                            // greedy argmax (u = -1.0 -> idx = 0) with true T=1.0 top-64 softmax probs in row[2 + n_cand ..]
++                            row[0] = -1.0f;
++                            row[1] = 1.0f;
+                         }
+                     }
+                     batch.set_embd_state(idx, { row, 1, (size_t) n_embd_dec });
+@@ -1571,25 +1577,40 @@ public:
+             // bonus-anchor drafts read the mask positions only, like DFlash
+             const int32_t i_draft_beg = sample_from_anchor ? 0 : 1;
+ 
+-            if (sampled[seq_id]) {
+-                // the tokens the graph drew, and the distribution q each one was drawn from
++            if (has_markov_context) {
++                // the tokens the graph drew (greedy or stochastic), and the top-64 softmax distribution in h_nextn
+                 const float * draws = llama_get_embeddings_nextn(ctx_dft);
+                 GGML_ASSERT(draws && "DSpark draws missing from h_nextn");
++                const char * env_p0 = std::getenv("INK_DRAFT_P0_MIN");
++                const char * env_pk = std::getenv("INK_DRAFT_PK_MIN");
++                const float  p0_min = env_p0 ? std::strtof(env_p0, nullptr) : params.p_min;
++                const float  pk_min = env_pk ? std::strtof(env_pk, nullptr) : params.p_min;
++
+                 for (int32_t i = i_draft_beg; i < n_block_tokens; ++i) {
+-                    const float * row = draws + (size_t) (beg + i) * n_embd_dec;
++                    const float * row    = draws + (size_t) (beg + i) * n_embd_dec;
+                     const int32_t n_cand = (int32_t) row[1];
++                    const float   p_top1 = n_cand > 0 ? row[2 + n_cand] : 1.0f;
+ 
+-                    auto & q = dp.result_q->emplace_back();
+-                    q.reserve(n_cand);
+-                    for (int32_t k = 0; k < n_cand; ++k) {
+-                        const float p = row[2 + n_cand + k];
+-                        q.push_back({ (llama_token) row[2 + k], std::log(p), p });
++                    if (!sampled[seq_id]) {
++                        const float thresh = (i == i_draft_beg) ? p0_min : pk_min;
++                        if (thresh > 0.0f && p_top1 < thresh) {
++                            break;
++                        }
++                    } else {
++                        auto & q = dp.result_q->emplace_back();
++                        q.reserve(n_cand);
++                        for (int32_t k = 0; k < n_cand; ++k) {
++                            const float p = row[2 + n_cand + k];
++                            q.push_back({ (llama_token) row[2 + k], std::log(p), p });
++                        }
+                     }
+                     result.push_back((llama_token) row[0]);
+                 }
+                 if (result.size() < (size_t) params.n_min) {
+                     result.clear();
+-                    dp.result_q->clear();
++                    if (sampled[seq_id]) {
++                        dp.result_q->clear();
++                    }
+                 }
+                 continue;
+             }
+diff --git a/include/llama.h b/include/llama.h
+index 9cc17a8..01e4fbf 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -436,6 +436,10 @@ extern "C" {
+         // a source/target/parent context
+         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
+         struct llama_context * ctx_other;
++
++        // BasinKV bounded-VRAM sparse KV cache for non-RoPE relative-bias Global Attention (inkling2_loop)
++        uint32_t basin_kv_window;  // 0 = disabled, e.g. 4096 or 8192
++        uint32_t basin_kv_refresh; // decode refresh interval in tokens (default: 16)
+     };
+ 
+     struct llama_model_tensor_override {
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 426c487..240070f 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -13,6 +13,7 @@ set(LLAMA_CORE_SOURCES
+     llama-adapter.cpp
+     llama-arch.cpp
+     llama-batch.cpp
++    llama-basin-kv.cpp
+     llama-chat.cpp
+     llama-context.cpp
+     llama-cparams.cpp
+diff --git a/src/llama-basin-kv.cpp b/src/llama-basin-kv.cpp
+new file mode 100644
+index 0000000..a4b0809
+--- /dev/null
++++ b/src/llama-basin-kv.cpp
+@@ -0,0 +1,621 @@
++#include "llama-basin-kv.h"
++
++#include "llama-kv-cells.h"
++
++#include <algorithm>
++#include <cassert>
++#include <cstdio>
++#include <cstring>
++#include <stdexcept>
++
++#if defined(__AVX2__) || (defined(_MSC_VER) && defined(__AVX2__))
++#include <immintrin.h>
++#define LLAMA_BASIN_KV_AVX2 1
++#endif
++
++//
++// llama_basin_kv
++//
++
++bool llama_basin_kv::compute_layout(
++        uint32_t   window,
++        uint32_t   n_ubatch,
++        uint32_t & out_n_recent,
++        uint32_t & out_recent_start,
++        uint32_t & out_n_cold_slots) {
++    if (window < 2048 || (window % BLOCK_SIZE) != 0) {
++        return false;
++    }
++    const uint32_t min_recent = 1536;
++    const uint32_t req_recent = GGML_PAD(REL_EXTENT + std::min<uint32_t>(n_ubatch, 512), BLOCK_SIZE);
++    const uint32_t n_recent   = std::max<uint32_t>(min_recent, req_recent);
++    if (window < N_SINKS + BLOCK_SIZE + n_recent) {
++        return false;
++    }
++    const uint32_t recent_start = window - n_recent;
++    const uint32_t cold_tokens  = recent_start - N_SINKS;
++    if ((cold_tokens % BLOCK_SIZE) != 0 || cold_tokens < BLOCK_SIZE) {
++        return false;
++    }
++    out_n_recent     = n_recent;
++    out_recent_start = recent_start;
++    out_n_cold_slots = cold_tokens / BLOCK_SIZE;
++    return true;
++}
++
++llama_basin_kv::llama_basin_kv(
++        uint32_t window,
++        uint32_t n_ubatch,
++        uint32_t refresh_interval,
++        std::vector<layer_desc> descs) :
++    window(window),
++    refresh_interval(refresh_interval > 0 ? refresh_interval : 16),
++    layers(std::move(descs)) {
++    if (!compute_layout(window, n_ubatch, n_recent, recent_start, n_cold_slots)) {
++        char buf[192];
++        std::snprintf(buf, sizeof(buf), "basin_kv: invalid window=%u n_ubatch=%u (need W >= 2048, W %% 16 == 0, W >= 64 + 16 + n_recent)", window, n_ubatch);
++        throw std::runtime_error(buf);
++    }
++    if (layers.empty()) {
++        throw std::runtime_error("basin_kv: no global attention layers registered");
++    }
++
++    storage.resize(layers.size());
++    for (size_t i = 0; i < layers.size(); ++i) {
++        const auto & d = layers[i];
++        if (d.k_row_bytes == 0 || d.v_row_bytes == 0 || d.n_embd_k_gqa == 0) {
++            char buf[128];
++            std::snprintf(buf, sizeof(buf), "basin_kv: invalid layer_desc for layer %d", d.il);
++            throw std::runtime_error(buf);
++        }
++        storage[i].k_block_bytes = d.k_row_bytes * BLOCK_SIZE;
++        storage[i].v_block_bytes = d.v_row_bytes * BLOCK_SIZE;
++        storage[i].slot_owner.assign(n_cold_slots, -1);
++        n_embd_k_max = std::max(n_embd_k_max, d.n_embd_k_gqa);
++    }
++}
++
++llama_basin_kv::~llama_basin_kv() {
++    if (q_mean_buf) {
++        ggml_backend_buffer_free(q_mean_buf);
++        q_mean_buf = nullptr;
++    }
++    if (q_mean_ctx) {
++        ggml_free(q_mean_ctx);
++        q_mean_ctx = nullptr;
++    }
++}
++
++int32_t llama_basin_kv::get_global_idx(int32_t il) const {
++    for (size_t i = 0; i < layers.size(); ++i) {
++        if (layers[i].il == il) {
++            return (int32_t) i;
++        }
++    }
++    return -1;
++}
++
++uint32_t llama_basin_kv::map_pos_to_slot(int32_t pos) const {
++    GGML_ASSERT(pos >= 0);
++    const uint32_t p = (uint32_t) pos;
++    if (p < window) {
++        return p;
++    }
++    return recent_start + ((p - recent_start) % n_recent);
++}
++
++uint32_t llama_basin_kv::get_max_ubatch() const {
++    GGML_ASSERT(n_recent > REL_EXTENT);
++    return n_recent - REL_EXTENT;
++}
++
++void llama_basin_kv::layer_storage::ensure_block(uint32_t cb, uint32_t n_embd_k_gqa) {
++    const size_t ci = cb / CHUNK_BLOCKS;
++    while (chunks.size() <= ci) {
++        chunk c;
++        c.k_data.resize((size_t) CHUNK_BLOCKS * k_block_bytes);
++        c.v_data.resize((size_t) CHUNK_BLOCKS * v_block_bytes);
++        c.k_mean.resize((size_t) CHUNK_BLOCKS * n_embd_k_gqa);
++        c.pos0.assign(CHUNK_BLOCKS, -1);
++        chunks.push_back(std::move(c));
++    }
++}
++
++size_t llama_basin_kv::host_bytes_used() const {
++    size_t total = 0;
++    for (size_t i = 0; i < storage.size(); ++i) {
++        for (const auto & c : storage[i].chunks) {
++            total += c.k_data.size() + c.v_data.size()
++                   + c.k_mean.size() * sizeof(float)
++                   + c.pos0.size()   * sizeof(int32_t);
++        }
++    }
++    return total;
++}
++
++void llama_basin_kv::reset() {
++    for (auto & s : storage) {
++        s.chunks.clear();
++        std::vector<layer_storage::chunk>().swap(s.chunks);
++        std::fill(s.slot_owner.begin(), s.slot_owner.end(), -1);
++    }
++    n_cold             = 0;
++    archived_up_to_pos = (int32_t) N_SINKS;
++    initialized_w      = false;
++}
++
++bool llama_basin_kv::can_seq_rm(int32_t p0) const {
++    if (p0 <= 0) {
++        return true;
++    }
++    if (!initialized_w) {
++        return true;
++    }
++    return p0 > archived_up_to_pos;
++}
++
++void llama_basin_kv::on_seq_rm(int32_t p0) {
++    if (p0 <= 0) {
++        reset();
++    }
++}
++
++void llama_basin_kv::compute_k_mean(
++        const layer_desc & desc,
++        const uint8_t *    k_raw,
++        float *            out_mean,
++        std::vector<float> & scratch_f32) {
++    const uint32_t n = desc.n_embd_k_gqa;
++    std::memset(out_mean, 0, (size_t) n * sizeof(float));
++
++    const auto * traits = ggml_get_type_traits(desc.type_k);
++    if (desc.type_k == GGML_TYPE_F32) {
++        for (uint32_t t = 0; t < BLOCK_SIZE; ++t) {
++            const float * row = reinterpret_cast<const float *>(k_raw + (size_t) t * desc.k_row_bytes);
++            for (uint32_t i = 0; i < n; ++i) {
++                out_mean[i] += row[i];
++            }
++        }
++    } else if (traits && traits->to_float) {
++        scratch_f32.resize(n);
++        for (uint32_t t = 0; t < BLOCK_SIZE; ++t) {
++            const uint8_t * row = k_raw + (size_t) t * desc.k_row_bytes;
++            traits->to_float(row, scratch_f32.data(), (int64_t) n);
++            for (uint32_t i = 0; i < n; ++i) {
++                out_mean[i] += scratch_f32[i];
++            }
++        }
++    } else {
++        GGML_ABORT("basin_kv: unsupported type_k=%d for k_mean", (int) desc.type_k);
++    }
++
++    const float inv = 1.0f / (float) BLOCK_SIZE;
++    for (uint32_t i = 0; i < n; ++i) {
++        out_mean[i] *= inv;
++    }
++}
++
++float llama_basin_kv::dot_product(const float * a, const float * b, uint32_t n) {
++#if defined(LLAMA_BASIN_KV_AVX2)
++    __m256 acc = _mm256_setzero_ps();
++    uint32_t i = 0;
++    for (; i + 8 <= n; i += 8) {
++        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
++    }
++    __m128 lo = _mm256_castps256_ps128(acc);
++    __m128 hi = _mm256_extractf128_ps(acc, 1);
++    __m128 s  = _mm_add_ps(lo, hi);
++    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
++    s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
++    float sum = _mm_cvtss_f32(s);
++    for (; i < n; ++i) {
++        sum += a[i] * b[i];
++    }
++    return sum;
++#else
++    float sum = 0.0f;
++    for (uint32_t i = 0; i < n; ++i) {
++        sum += a[i] * b[i];
++    }
++    return sum;
++#endif
++}
++
++llama_basin_kv::archive_plan llama_basin_kv::plan_archive(
++        const llama_kv_cells & cells,
++        const int32_t *        positions,
++        uint32_t               n_tokens) const {
++    archive_plan plan;
++    bool need_init = !initialized_w;
++    for (uint32_t i = 0; i < n_tokens; ++i) {
++        const int32_t pt = positions[i];
++        if (pt < (int32_t) window) {
++            continue;
++        }
++        if (need_init) {
++            plan.need_init_w = true;
++            need_init = false;
++        }
++        const uint32_t slot = map_pos_to_slot(pt);
++        GGML_ASSERT(slot >= recent_start && slot < window);
++        const uint32_t rel        = slot - recent_start;
++        const uint32_t block_base = recent_start + (rel / BLOCK_SIZE) * BLOCK_SIZE;
++
++        // Avoid listing the same ring block twice inside one ubatch.
++        bool dup = false;
++        for (uint32_t existing : plan.ring_block_slots) {
++            if (existing == block_base) {
++                dup = true;
++                break;
++            }
++        }
++        if (dup) {
++            continue;
++        }
++
++        // Only archive if this block holds valid unarchived tokens that have wrapped a full recent ring.
++        // Note: if W is crossed in the same batch, init_w raises archived_up_to_pos to recent_start,
++        // and blocks in [recent_start, window) still have old_pos >= recent_start and pt - old_pos >= n_recent.
++        if (!cells.is_empty(block_base)) {
++            const int32_t old_pos = cells.pos_get(block_base);
++            if (old_pos >= archived_up_to_pos && (pt - old_pos) >= (int32_t) n_recent) {
++                plan.ring_block_slots.push_back(block_base);
++                plan.ring_block_pos.push_back(old_pos);
++            }
++        }
++    }
++
++    // Keep ring blocks ordered by logical position so archived_up_to_pos advances monotonically.
++    if (plan.ring_block_slots.size() > 1) {
++        std::vector<size_t> order(plan.ring_block_slots.size());
++        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
++        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
++            return plan.ring_block_pos[a] < plan.ring_block_pos[b];
++        });
++        std::vector<uint32_t> sorted_slots(order.size());
++        std::vector<int32_t>  sorted_pos(order.size());
++        for (size_t i = 0; i < order.size(); ++i) {
++            sorted_slots[i] = plan.ring_block_slots[order[i]];
++            sorted_pos[i]   = plan.ring_block_pos[order[i]];
++        }
++        plan.ring_block_slots.swap(sorted_slots);
++        plan.ring_block_pos.swap(sorted_pos);
++    }
++
++    return plan;
++}
++
++void llama_basin_kv::archive_init_w_from_raw(
++        int32_t global_idx,
++        const uint8_t * const * k_blocks,
++        const uint8_t * const * v_blocks,
++        uint32_t n_blocks) {
++    GGML_ASSERT(n_blocks == n_cold_slots);
++    auto & d = layers[global_idx];
++    auto & s = storage[global_idx];
++    for (uint32_t cb = 0; cb < n_blocks; ++cb) {
++        s.ensure_block(cb, d.n_embd_k_gqa);
++        const size_t ci = cb / CHUNK_BLOCKS;
++        const size_t bi = cb % CHUNK_BLOCKS;
++        auto & c = s.chunks[ci];
++        std::memcpy(c.k_data.data() + bi * s.k_block_bytes, k_blocks[cb], s.k_block_bytes);
++        std::memcpy(c.v_data.data() + bi * s.v_block_bytes, v_blocks[cb], s.v_block_bytes);
++        compute_k_mean(d, k_blocks[cb], c.k_mean.data() + bi * d.n_embd_k_gqa, scratch_f32);
++        c.pos0[bi] = (int32_t) (N_SINKS + cb * BLOCK_SIZE);
++        s.slot_owner[cb] = (int32_t) cb;
++    }
++}
++
++void llama_basin_kv::commit_init_w() {
++    n_cold             = n_cold_slots;
++    archived_up_to_pos = (int32_t) recent_start;
++    initialized_w      = true;
++}
++
++void llama_basin_kv::archive_block_from_raw(
++        int32_t global_idx,
++        uint32_t cb,
++        int32_t pos_start,
++        const uint8_t * k_raw,
++        const uint8_t * v_raw) {
++    auto & d = layers[global_idx];
++    auto & s = storage[global_idx];
++    s.ensure_block(cb, d.n_embd_k_gqa);
++    const size_t ci = cb / CHUNK_BLOCKS;
++    const size_t bi = cb % CHUNK_BLOCKS;
++    auto & c = s.chunks[ci];
++    std::memcpy(c.k_data.data() + bi * s.k_block_bytes, k_raw, s.k_block_bytes);
++    std::memcpy(c.v_data.data() + bi * s.v_block_bytes, v_raw, s.v_block_bytes);
++    compute_k_mean(d, k_raw, c.k_mean.data() + bi * d.n_embd_k_gqa, scratch_f32);
++    c.pos0[bi] = pos_start;
++}
++
++void llama_basin_kv::commit_block(int32_t, int32_t new_archived_up_to) {
++    n_cold++;
++    if (new_archived_up_to > archived_up_to_pos) {
++        archived_up_to_pos = new_archived_up_to;
++    }
++}
++
++std::vector<uint32_t> llama_basin_kv::archive_before_apply(
++        const llama_kv_cells & cells,
++        const int32_t *        positions,
++        uint32_t               n_tokens) {
++    std::vector<uint32_t> evicted_blocks;
++    // Fast path: nothing crosses window W.
++    bool any_over = false;
++    for (uint32_t i = 0; i < n_tokens; ++i) {
++        if (positions[i] >= (int32_t) window) {
++            any_over = true;
++            break;
++        }
++    }
++    if (!any_over) {
++        return evicted_blocks;
++    }
++
++    const archive_plan plan = plan_archive(cells, positions, n_tokens);
++
++    if (plan.need_init_w) {
++        const size_t cold_k_bytes = (size_t) n_cold_slots * BLOCK_SIZE;
++        for (size_t l = 0; l < layers.size(); ++l) {
++            const auto & d = layers[l];
++            auto & s = storage[l];
++            GGML_ASSERT(d.k_tensor && d.v_tensor && d.k_tensor->buffer && d.v_tensor->buffer);
++
++            const size_t k_off = (size_t) N_SINKS * d.k_row_bytes;
++            const size_t v_off = (size_t) N_SINKS * d.v_row_bytes;
++            const size_t k_len = cold_k_bytes * d.k_row_bytes;
++            const size_t v_len = cold_k_bytes * d.v_row_bytes;
++
++            scratch_raw_k.resize(k_len);
++            scratch_raw_v.resize(v_len);
++            ggml_backend_tensor_get(d.k_tensor, scratch_raw_k.data(), k_off, k_len);
++            ggml_backend_tensor_get(d.v_tensor, scratch_raw_v.data(), v_off, v_len);
++
++            for (uint32_t cb = 0; cb < n_cold_slots; ++cb) {
++                archive_block_from_raw(
++                        (int32_t) l,
++                        cb,
++                        (int32_t) (N_SINKS + cb * BLOCK_SIZE),
++                        scratch_raw_k.data() + (size_t) cb * s.k_block_bytes,
++                        scratch_raw_v.data() + (size_t) cb * s.v_block_bytes);
++                s.slot_owner[cb] = (int32_t) cb;
++            }
++        }
++        commit_init_w();
++        std::fprintf(stderr, "basin_kv: initialized W=%u (archived %u cold blocks, %.2f MiB host RAM)\n",
++                window, n_cold, (double) host_bytes_used() / (1024.0 * 1024.0));
++    }
++
++    for (size_t bi = 0; bi < plan.ring_block_slots.size(); ++bi) {
++        const uint32_t slot_base = plan.ring_block_slots[bi];
++        const int32_t  old_pos   = plan.ring_block_pos[bi];
++        // Guard against re-archiving blocks already included in init_w.
++        if (old_pos < archived_up_to_pos) {
++            continue;
++        }
++        const uint32_t cb = n_cold;
++        for (size_t l = 0; l < layers.size(); ++l) {
++            const auto & d = layers[l];
++            auto & s = storage[l];
++            GGML_ASSERT(d.k_tensor && d.v_tensor && d.k_tensor->buffer && d.v_tensor->buffer);
++
++            const size_t k_off = (size_t) slot_base * d.k_row_bytes;
++            const size_t v_off = (size_t) slot_base * d.v_row_bytes;
++            scratch_raw_k.resize(s.k_block_bytes);
++            scratch_raw_v.resize(s.v_block_bytes);
++            ggml_backend_tensor_get(d.k_tensor, scratch_raw_k.data(), k_off, s.k_block_bytes);
++            ggml_backend_tensor_get(d.v_tensor, scratch_raw_v.data(), v_off, s.v_block_bytes);
++
++            archive_block_from_raw((int32_t) l, cb, old_pos, scratch_raw_k.data(), scratch_raw_v.data());
++        }
++        commit_block((int32_t) layers.size(), old_pos + (int32_t) BLOCK_SIZE);
++        evicted_blocks.push_back(slot_base);
++    }
++
++    return evicted_blocks;
++}
++
++int32_t llama_basin_kv::select_and_stage(
++        int32_t       global_idx,
++        const float * q_mean,
++        uint32_t      n_q,
++        uint8_t *     h_stage_k,
++        uint8_t *     h_stage_v,
++        int32_t *     h_stage_slots,
++        int32_t       max_transfers) {
++    if (global_idx < 0 || (size_t) global_idx >= layers.size()) {
++        return -1;
++    }
++    if (n_cold <= n_cold_slots) {
++        return 0;
++    }
++    // Lightweight probe mode: caller checks whether any cold retrieval is needed without DtoH sync.
++    if (q_mean == nullptr) {
++        return 1;
++    }
++    if (max_transfers <= 0) {
++        return 0;
++    }
++    const auto & d = layers[global_idx];
++    auto & s = storage[global_idx];
++    GGML_ASSERT(n_q == d.n_embd_k_gqa);
++
++    // 1. Score all archived cold blocks against current query mean.
++    scratch_scores.resize(n_cold);
++    for (uint32_t cb = 0; cb < n_cold; ++cb) {
++        const size_t ci = cb / CHUNK_BLOCKS;
++        const size_t bi = cb % CHUNK_BLOCKS;
++        const float * km = s.chunks[ci].k_mean.data() + bi * d.n_embd_k_gqa;
++        scratch_scores[cb] = { dot_product(q_mean, km, n_q), cb };
++    }
++
++    // 2. Partial sort top n_cold_slots.
++    std::nth_element(
++            scratch_scores.begin(),
++            scratch_scores.begin() + n_cold_slots,
++            scratch_scores.end(),
++            [](const auto & a, const auto & b) { return a.first > b.first; });
++
++    scratch_want.assign(n_cold, 0);
++    for (uint32_t i = 0; i < n_cold_slots; ++i) {
++        scratch_want[scratch_scores[i].second] = 1;
++    }
++
++    // 3. Keep already-resident desired blocks in place; collect evictable slots.
++    scratch_resident.assign(n_cold, 0);
++    scratch_free_slots.clear();
++    for (uint32_t cs = 0; cs < n_cold_slots; ++cs) {
++        const int32_t owner = s.slot_owner[cs];
++        if (owner >= 0 && (uint32_t) owner < n_cold && scratch_want[(uint32_t) owner]) {
++            scratch_resident[(uint32_t) owner] = 1;
++        } else {
++            scratch_free_slots.push_back(cs);
++        }
++    }
++
++    // 4. Stage only missing desired blocks (raw quantized bytes, zero CPU dequant).
++    int32_t n_tx = 0;
++    const int32_t limit = std::min<int32_t>(max_transfers, (int32_t) scratch_free_slots.size());
++    for (uint32_t i = 0; i < n_cold_slots && n_tx < limit; ++i) {
++        const uint32_t cb = scratch_scores[i].second;
++        if (scratch_resident[cb]) {
++            continue;
++        }
++        const uint32_t cs = scratch_free_slots[n_tx];
++        const size_t ci = cb / CHUNK_BLOCKS;
++        const size_t bi = cb % CHUNK_BLOCKS;
++        const auto & c = s.chunks[ci];
++
++        std::memcpy(h_stage_k + (size_t) n_tx * s.k_block_bytes,
++                    c.k_data.data() + bi * s.k_block_bytes,
++                    s.k_block_bytes);
++        std::memcpy(h_stage_v + (size_t) n_tx * s.v_block_bytes,
++                    c.v_data.data() + bi * s.v_block_bytes,
++                    s.v_block_bytes);
++        h_stage_slots[n_tx] = (int32_t) (N_SINKS + cs * BLOCK_SIZE);
++        s.slot_owner[cs] = (int32_t) cb;
++        n_tx++;
++    }
++
++    return n_tx;
++}
++
++int32_t llama_basin_kv::prefill_select_trampoline(
++        void *        user_ctx,
++        int32_t       global_idx,
++        const float * q_mean,
++        uint32_t      n_q,
++        uint8_t *     h_stage_k,
++        uint8_t *     h_stage_v,
++        int32_t *     h_stage_slots,
++        int32_t       max_transfers) {
++    if (!user_ctx) {
++        return -1;
++    }
++    return static_cast<llama_basin_kv *>(user_ctx)->select_and_stage(
++            global_idx, q_mean, n_q, h_stage_k, h_stage_v, h_stage_slots, max_transfers);
++}
++
++void llama_basin_kv::alloc_q_mean_tensor(ggml_backend_buffer_type_t buft, bool no_alloc) {
++    if (t_q_mean) {
++        return;
++    }
++    ggml_init_params params = {
++        /*.mem_size   =*/ ggml_tensor_overhead() * 2,
++        /*.mem_buffer =*/ nullptr,
++        /*.no_alloc   =*/ true,
++    };
++    q_mean_ctx = ggml_init(params);
++    if (!q_mean_ctx) {
++        throw std::runtime_error("basin_kv: failed to create ggml context for q_mean buffer");
++    }
++    t_q_mean = ggml_new_tensor_2d(q_mean_ctx, GGML_TYPE_F32, n_embd_k_max, (int64_t) layers.size());
++    ggml_set_name(t_q_mean, "basin_kv_q_mean");
++
++    if (no_alloc) {
++        return;
++    }
++    q_mean_buf = ggml_backend_alloc_ctx_tensors_from_buft(q_mean_ctx, buft);
++    if (!q_mean_buf) {
++        throw std::runtime_error("basin_kv: failed to allocate q_mean buffer");
++    }
++    ggml_backend_buffer_clear(q_mean_buf, 0);
++}
++
++bool llama_basin_kv::should_refresh_decode(int32_t last_pos) const {
++    if (!initialized_w || n_cold <= n_cold_slots || last_pos < (int32_t) window) {
++        return false;
++    }
++    return ((uint32_t) last_pos % refresh_interval) == 0;
++}
++
++void llama_basin_kv::refresh_decode_all() {
++    if (!t_q_mean || !t_q_mean->buffer || n_cold <= n_cold_slots) {
++        return;
++    }
++    const size_t total_floats = (size_t) n_embd_k_max * layers.size();
++    scratch_q_all.resize(total_floats);
++    ggml_backend_tensor_get(t_q_mean, scratch_q_all.data(), 0, total_floats * sizeof(float));
++
++    for (size_t l = 0; l < layers.size(); ++l) {
++        const auto & d = layers[l];
++        auto & s = storage[l];
++        if (!d.k_tensor || !d.v_tensor || !d.k_tensor->buffer || !d.v_tensor->buffer) {
++            continue;
++        }
++        s.stage_k.resize((size_t) n_cold_slots * s.k_block_bytes);
++        s.stage_v.resize((size_t) n_cold_slots * s.v_block_bytes);
++        s.stage_slots.resize(n_cold_slots);
++
++        const float * q_vec = scratch_q_all.data() + l * n_embd_k_max;
++        const int32_t n_tx = select_and_stage(
++                (int32_t) l, q_vec, d.n_embd_k_gqa,
++                s.stage_k.data(), s.stage_v.data(), s.stage_slots.data(),
++                (int32_t) n_cold_slots);
++        for (int32_t i = 0; i < n_tx; ++i) {
++            const size_t slot = (size_t) s.stage_slots[i];
++            ggml_backend_tensor_set(d.k_tensor,
++                    s.stage_k.data() + (size_t) i * s.k_block_bytes,
++                    slot * d.k_row_bytes,
++                    s.k_block_bytes);
++            ggml_backend_tensor_set(d.v_tensor,
++                    s.stage_v.data() + (size_t) i * s.v_block_bytes,
++                    slot * d.v_row_bytes,
++                    s.v_block_bytes);
++        }
++    }
++}
++
++int32_t llama_basin_kv::get_slot_owner(int32_t global_idx, uint32_t cold_slot) const {
++    return storage[global_idx].slot_owner[cold_slot];
++}
++
++int32_t llama_basin_kv::get_block_pos_start(int32_t global_idx, uint32_t cb) const {
++    const size_t ci = cb / CHUNK_BLOCKS;
++    const size_t bi = cb % CHUNK_BLOCKS;
++    return storage[global_idx].chunks[ci].pos0[bi];
++}
++
++const uint8_t * llama_basin_kv::get_block_k_raw(int32_t global_idx, uint32_t cb) const {
++    const auto & s = storage[global_idx];
++    const size_t ci = cb / CHUNK_BLOCKS;
++    const size_t bi = cb % CHUNK_BLOCKS;
++    return s.chunks[ci].k_data.data() + bi * s.k_block_bytes;
++}
++
++const uint8_t * llama_basin_kv::get_block_v_raw(int32_t global_idx, uint32_t cb) const {
++    const auto & s = storage[global_idx];
++    const size_t ci = cb / CHUNK_BLOCKS;
++    const size_t bi = cb % CHUNK_BLOCKS;
++    return s.chunks[ci].v_data.data() + bi * s.v_block_bytes;
++}
++
++const float * llama_basin_kv::get_block_k_mean(int32_t global_idx, uint32_t cb) const {
++    const auto & d = layers[global_idx];
++    const auto & s = storage[global_idx];
++    const size_t ci = cb / CHUNK_BLOCKS;
++    const size_t bi = cb % CHUNK_BLOCKS;
++    return s.chunks[ci].k_mean.data() + bi * d.n_embd_k_gqa;
++}
+diff --git a/src/llama-basin-kv.h b/src/llama-basin-kv.h
+new file mode 100644
+index 0000000..fd0e5f6
+--- /dev/null
++++ b/src/llama-basin-kv.h
+@@ -0,0 +1,247 @@
++#pragma once
++
++#include "ggml.h"
++#include "ggml-backend.h"
++
++#include <cstddef>
++#include <cstdint>
++#include <functional>
++#include <vector>
++
++class llama_kv_cells;
++
++// Bounded-VRAM Sparse KV Cache Manager (BasinKV) for non-RoPE relative-bias Global Attention layers
++// (Neutrino-2 / Inkling-2-Mini).
++//
++// Physical VRAM layout per Global Attention layer (size = window W, single sequence):
++//   [0, n_sinks)                     : permanently pinned attention sinks (64 tokens = 4 blocks)
++//   [n_sinks, recent_start)          : cold slot ring (n_cold_slots * 16 tokens)
++//   [recent_start, window)           : lossless recent ring (n_recent >= 1024 + n_ubatch, default 1536)
++//
++// Cold blocks store raw quantized K/V bytes directly in the VRAM cache format (q8_0 / q4_0 / f16)
++// with zero re-quantization loss and zero CPU dequantization cost on refresh.
++class llama_basin_kv {
++public:
++    static constexpr uint32_t BLOCK_SIZE   = 16;
++    static constexpr uint32_t SINK_BLOCKS  = 4;
++    static constexpr uint32_t N_SINKS      = SINK_BLOCKS * BLOCK_SIZE; // 64
++    static constexpr uint32_t CHUNK_BLOCKS = 256; // 4096 tokens per dynamic host chunk
++    static constexpr uint32_t REL_EXTENT   = 1024;
++
++    struct layer_desc {
++        int32_t       il           = -1;
++        uint32_t      n_embd_k_gqa = 0;
++        uint32_t      n_embd_v_gqa = 0;
++        size_t        k_row_bytes  = 0;
++        size_t        v_row_bytes  = 0;
++        ggml_type     type_k       = GGML_TYPE_F16;
++        ggml_type     type_v       = GGML_TYPE_F16;
++        ggml_tensor * k_tensor     = nullptr;
++        ggml_tensor * v_tensor     = nullptr;
++    };
++
++    // C callback invoked from ggml_inkling2_basin_refresh during prefill (n_tokens > 1).
++    // Returns number of cold blocks staged to h_stage_k / h_stage_v / h_stage_slots.
++    // Returns -1 on error.
++    using prefill_select_fn = int32_t (*)(
++            void *          user_ctx,
++            int32_t         global_idx,
++            const float *   q_mean,
++            uint32_t        n_q,
++            uint8_t *       h_stage_k,
++            uint8_t *       h_stage_v,
++            int32_t *       h_stage_slots,
++            int32_t         max_transfers);
++
++    llama_basin_kv(
++            uint32_t window,
++            uint32_t n_ubatch,
++            uint32_t refresh_interval,
++            std::vector<layer_desc> descs);
++
++    ~llama_basin_kv();
++
++    llama_basin_kv(const llama_basin_kv &) = delete;
++    llama_basin_kv & operator=(const llama_basin_kv &) = delete;
++
++    // Layout queries
++    uint32_t get_window()           const { return window; }
++    uint32_t get_n_sinks()          const { return N_SINKS; }
++    uint32_t get_n_recent()         const { return n_recent; }
++    uint32_t get_recent_start()     const { return recent_start; }
++    uint32_t get_n_cold_slots()     const { return n_cold_slots; }
++    uint32_t get_refresh_interval() const { return refresh_interval; }
++    uint32_t get_n_layers()         const { return (uint32_t) layers.size(); }
++    uint32_t get_n_cold()           const { return n_cold; }
++    int32_t  get_archived_up_to()   const { return archived_up_to_pos; }
++    bool     is_initialized_w()     const { return initialized_w; }
++
++    // Map physical layer id -> global index in [0, n_layers), or -1 if not managed.
++    int32_t get_global_idx(int32_t il) const;
++    const layer_desc & get_layer(int32_t global_idx) const { return layers[global_idx]; }
++
++    // Deterministic slot mapping for a single sequence (pos >= 0):
++    //   pos < window  -> pos
++    //   pos >= window -> recent_start + ((pos - recent_start) % n_recent)
++    uint32_t map_pos_to_slot(int32_t pos) const;
++
++    // Max valid ubatch size so every token keeps exact relative bias for distance < 1024
++    // and never overwrites its own unconsumed recent ring block.
++    uint32_t get_max_ubatch() const;
++
++    // Total host RAM currently allocated for archived cold blocks (0 B when pos < window).
++    size_t host_bytes_used() const;
++
++    // Reset all cold storage and slot ownership back to 0 B RAM.
++    void reset();
++
++    // Check if rollback to p0 is allowed (p0 <= 0 -> full reset; p0 > archived_up_to_pos -> OK; else false).
++    bool can_seq_rm(int32_t p0) const;
++    void on_seq_rm(int32_t p0);
++
++    // Return list of evicted recent-ring block start indices touched by batch positions [positions, positions + n_tokens).
++    // If need_init_w is set, caller must perform the one-time archive of [N_SINKS, recent_start) first.
++    struct archive_plan {
++        bool                  need_init_w = false;
++        std::vector<uint32_t> ring_block_slots; // slot indices (aligned to 16, in [recent_start, window))
++        std::vector<int32_t>  ring_block_pos;   // logical start pos of each evicted block
++    };
++    archive_plan plan_archive(
++            const llama_kv_cells & cells,
++            const int32_t *        positions,
++            uint32_t               n_tokens) const;
++
++    // Archive cold region [N_SINKS, recent_start) and/or evicted recent-ring blocks from backend tensors.
++    // Returns the list of evicted ring block start slots (aligned to 16) so apply_ubatch can clear
++    // those exact 16-cell blocks before writing new tokens.
++    // MUST only be called during real apply() (never during dry-run prepare()).
++    std::vector<uint32_t> archive_before_apply(
++            const llama_kv_cells & cells,
++            const int32_t *        positions,
++            uint32_t               n_tokens);
++
++    // Host-only archival helpers (also used directly by unit tests).
++    void archive_init_w_from_raw(
++            int32_t global_idx,
++            const uint8_t * const * k_blocks,
++            const uint8_t * const * v_blocks,
++            uint32_t n_blocks);
++    void commit_init_w();
++
++    void archive_block_from_raw(
++            int32_t global_idx,
++            uint32_t cb,
++            int32_t pos_start,
++            const uint8_t * k_raw,
++            const uint8_t * v_raw);
++    void commit_block(int32_t global_idx_ignored_count, int32_t new_archived_up_to);
++
++    // Compute relevance scores via AVX2 (or scalar fallback) dot product against k_mean centroids,
++    // pick Top-n_cold_slots cold blocks, keep already-resident blocks in place, and copy only the
++    // missing blocks into caller-supplied staging buffers.
++    // Returns number of blocks staged (0..n_cold_slots).
++    int32_t select_and_stage(
++            int32_t       global_idx,
++            const float * q_mean,
++            uint32_t      n_q,
++            uint8_t *     h_stage_k,
++            uint8_t *     h_stage_v,
++            int32_t *     h_stage_slots,
++            int32_t       max_transfers);
++
++    // C-compatible bridge for ggml_inkling2_basin_refresh.
++    static int32_t prefill_select_trampoline(
++            void *        user_ctx,
++            int32_t       global_idx,
++            const float * q_mean,
++            uint32_t      n_q,
++            uint8_t *     h_stage_k,
++            uint8_t *     h_stage_v,
++            int32_t *     h_stage_slots,
++            int32_t       max_transfers);
++
++    // Decode-time refresh support (CUDA-Graph-friendly: graph writes only 4 KiB q_mean per layer).
++    void alloc_q_mean_tensor(ggml_backend_buffer_type_t buft, bool no_alloc);
++    ggml_tensor * get_q_mean_tensor() const { return t_q_mean; }
++    bool should_refresh_decode(int32_t last_pos) const;
++    void refresh_decode_all();
++
++    // Inspection helpers for tests/logging
++    int32_t get_slot_owner(int32_t global_idx, uint32_t cold_slot) const;
++    int32_t get_block_pos_start(int32_t global_idx, uint32_t cb) const;
++    const uint8_t * get_block_k_raw(int32_t global_idx, uint32_t cb) const;
++    const uint8_t * get_block_v_raw(int32_t global_idx, uint32_t cb) const;
++    const float   * get_block_k_mean(int32_t global_idx, uint32_t cb) const;
++
++    // Static validation & layout helper.
++    static bool compute_layout(
++            uint32_t   window,
++            uint32_t   n_ubatch,
++            uint32_t & out_n_recent,
++            uint32_t & out_recent_start,
++            uint32_t & out_n_cold_slots);
++
++private:
++    struct layer_storage {
++        // Each chunk holds CHUNK_BLOCKS consecutive blocks:
++        //   k_data: CHUNK_BLOCKS * BLOCK_SIZE * k_row_bytes
++        //   v_data: CHUNK_BLOCKS * BLOCK_SIZE * v_row_bytes
++        //   k_mean: CHUNK_BLOCKS * n_embd_k_gqa floats
++        //   pos0:   CHUNK_BLOCKS int32_t (logical start pos)
++        struct chunk {
++            std::vector<uint8_t> k_data;
++            std::vector<uint8_t> v_data;
++            std::vector<float>   k_mean;
++            std::vector<int32_t> pos0;
++        };
++
++        size_t k_block_bytes = 0;
++        size_t v_block_bytes = 0;
++        std::vector<chunk> chunks;
++        std::vector<int32_t> slot_owner; // [n_cold_slots], -1 if empty
++
++        // Reusable decode staging buffers (allocated on demand when n_cold > n_cold_slots)
++        std::vector<uint8_t> stage_k;
++        std::vector<uint8_t> stage_v;
++        std::vector<int32_t> stage_slots;
++
++        void ensure_block(uint32_t cb, uint32_t n_embd_k_gqa);
++    };
++
++    static void compute_k_mean(
++            const layer_desc & desc,
++            const uint8_t *    k_raw,
++            float *            out_mean,
++            std::vector<float> & scratch_f32);
++
++    static float dot_product(const float * a, const float * b, uint32_t n);
++
++    const uint32_t window           = 0;
++    const uint32_t refresh_interval = 16;
++    uint32_t       n_recent         = 1536;
++    uint32_t       recent_start     = 0;
++    uint32_t       n_cold_slots     = 0;
++
++    std::vector<layer_desc>    layers;
++    std::vector<layer_storage> storage;
++
++    uint32_t n_cold             = 0;
++    int32_t  archived_up_to_pos = (int32_t) N_SINKS;
++    bool     initialized_w      = false;
++
++    // Reusable scratch buffers
++    std::vector<float>                      scratch_f32;
++    std::vector<std::pair<float, uint32_t>> scratch_scores;
++    std::vector<uint8_t>                    scratch_want;
++    std::vector<uint8_t>                    scratch_resident;
++    std::vector<uint32_t>                   scratch_free_slots;
++    std::vector<uint8_t>                    scratch_raw_k;
++    std::vector<uint8_t>                    scratch_raw_v;
++    std::vector<float>                      scratch_q_all;
++
++    // Decode-time q_mean buffer [n_embd_k_max, n_layers] (F32, 32 KiB for 8 layers x 1024)
++    uint32_t                  n_embd_k_max = 0;
++    ggml_context *            q_mean_ctx   = nullptr;
++    ggml_backend_buffer_t     q_mean_buf   = nullptr;
++    ggml_tensor *             t_q_mean     = nullptr;
++};
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 8de28ed..a9a7b8d 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -6,7 +6,9 @@
+ #include "llama-impl.h"
+ #include "llama-batch.h"
+ #include "llama-io.h"
++#include "llama-basin-kv.h"
+ #include "llama-memory.h"
++#include "llama-memory-hybrid-iswa.h"
+ #include "llama-mmap.h"
+ #include "llama-model.h"
+ #include "llama-moe-cache.h"
+@@ -355,6 +357,8 @@ llama_context::llama_context(
+ 
+     cparams.moe_cache_size      = params.moe_cache_size;
+     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
++    cparams.basin_kv_window     = params.basin_kv_window;
++    cparams.basin_kv_refresh    = params.basin_kv_refresh > 0 ? params.basin_kv_refresh : 16;
+ 
+     // resolved after flash attention, see resolve_fused_ops()
+     {
+@@ -425,6 +429,32 @@ llama_context::llama_context(
+     LLAMA_LOG_INFO("%s: n_outputs_max         = %u\n",   __func__, cparams.n_outputs_max);
+     LLAMA_LOG_INFO("%s: n_outputs_max_per_seq = %u\n",   __func__, cparams.n_outputs_max_per_seq);
+ 
++    if (cparams.basin_kv_window > 0) {
++        if (model.arch != LLM_ARCH_INKLING2 && model.arch != LLM_ARCH_INKLING2_LOOP) {
++            LLAMA_LOG_WARN("%s: --basin-kv is only supported for inkling2/inkling2_loop; disabling\n", __func__);
++            cparams.basin_kv_window = 0;
++        } else if (cparams.n_seq_max != 1) {
++            throw std::runtime_error("basin_kv: requires n_seq_max == 1 (-np 1)");
++        } else if (!cparams.flash_attn) {
++            throw std::runtime_error("basin_kv: requires flash_attn (-fa 1)");
++        } else if (cparams.basin_kv_window >= cparams.n_ctx_seq) {
++            LLAMA_LOG_INFO("%s: basin_kv_window (%u) >= n_ctx_seq (%u); using standard dense KV cache\n",
++                    __func__, cparams.basin_kv_window, cparams.n_ctx_seq);
++            cparams.basin_kv_window = 0;
++        } else {
++            uint32_t nr = 0, rs = 0, nc = 0;
++            if (!llama_basin_kv::compute_layout(cparams.basin_kv_window, cparams.n_ubatch, nr, rs, nc)) {
++                throw std::runtime_error(format("basin_kv: invalid window=%u for n_ubatch=%u", cparams.basin_kv_window, cparams.n_ubatch));
++            }
++            if (cparams.n_ubatch > nr - llama_basin_kv::REL_EXTENT) {
++                throw std::runtime_error(format("basin_kv: n_ubatch (%u) exceeds max (%u) for window=%u",
++                        cparams.n_ubatch, nr - llama_basin_kv::REL_EXTENT, cparams.basin_kv_window));
++            }
++            LLAMA_LOG_INFO("%s: basin_kv              = W=%u (sinks=64, cold=%u [%u tok], recent=%u, refresh=%u)\n",
++                    __func__, cparams.basin_kv_window, nc, nc * llama_basin_kv::BLOCK_SIZE, nr, cparams.basin_kv_refresh);
++        }
++    }
++
+     if (cparams.n_ctx_seq < hparams.n_ctx_train) {
+         LLAMA_LOG_INFO("%s: n_ctx_seq (%u) < n_ctx_train (%u) -- the full capacity of the model will not be utilized\n",
+                 __func__, cparams.n_ctx_seq, hparams.n_ctx_train);
+@@ -518,12 +548,14 @@ llama_context::llama_context(
+     // init the memory module
+     if (!hparams.vocab_only) {
+         llama_memory_params params_mem = {
+-            /*.type_k    =*/ params.type_k,
+-            /*.type_v    =*/ params.type_v,
+-            /*.swa_full  =*/ params.swa_full,
+-            /*.ctx_type  =*/ cparams.ctx_type,
+-            /*.mem_other =*/ llama_get_memory(cparams.ctx_other),
+-            /*.no_alloc  =*/ model.no_alloc(),
++            /*.type_k           =*/ params.type_k,
++            /*.type_v           =*/ params.type_v,
++            /*.swa_full         =*/ params.swa_full,
++            /*.ctx_type         =*/ cparams.ctx_type,
++            /*.mem_other        =*/ llama_get_memory(cparams.ctx_other),
++            /*.no_alloc         =*/ model.no_alloc(),
++            /*.basin_kv_window  =*/ cparams.basin_kv_window,
++            /*.basin_kv_refresh =*/ cparams.basin_kv_refresh,
+         };
+ 
+         memory.reset(model.create_memory(params_mem, cparams));
+@@ -1882,6 +1914,23 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+         return nullptr;
+     }
+ 
++    // BasinKV inter-ubatch & speculative-verify cold-block refresh (zero custom ops, zero CPU splits)
++    if (cparams.basin_kv_window > 0 && memory && ubatch.n_tokens > 0) {
++        auto * mem_hyb = dynamic_cast<llama_memory_hybrid_iswa *>(memory.get());
++        auto * basin   = mem_hyb ? mem_hyb->get_mem_attn()->get_base()->get_basin_kv() : nullptr;
++        if (basin && basin->get_n_cold() > basin->get_n_cold_slots()) {
++            bool do_refresh = ubatch.n_tokens > 16;
++            for (uint32_t ti = 0; !do_refresh && ti < ubatch.n_tokens; ++ti) {
++                if (basin->should_refresh_decode(ubatch.pos[ti])) {
++                    do_refresh = true;
++                }
++            }
++            if (do_refresh) {
++                basin->refresh_decode_all();
++            }
++        }
++    }
++
+     ret = GGML_STATUS_SUCCESS;
+ 
+     return res;
+@@ -4485,6 +4534,8 @@ llama_context_params llama_context_default_params() {
+         /*.sampler                     =*/ nullptr,
+         /*.n_sampler                   =*/ 0,
+         /*.ctx_other                   =*/ nullptr,
++        /*.basin_kv_window             =*/ 0,
++        /*.basin_kv_refresh            =*/ 16,
+     };
+ 
+     return result;
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index d1e7e12..ef38631 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -74,4 +74,7 @@ struct llama_cparams {
+ 
+     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
+     llama_context * ctx_state_src;
++
++    uint32_t basin_kv_window  = 0;
++    uint32_t basin_kv_refresh = 16;
+ };
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+index eb5872f..87abb1e 100644
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -8,6 +8,7 @@
+ #include "llama-sampler.h"
+ 
+ #include "llama-kv-cache.h"
++#include "llama-basin-kv.h"
+ #include "llama-kv-cache-iswa.h"
+ #include "llama-kv-cache-dsa.h"
+ #include "llama-kv-cache-dsa-iswa.h"
+@@ -2821,7 +2822,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
+     // Use per-layer n_expert_used to bound the graph even during warmup (avoids
+     // the large-add-nodes issue for uniform arches; for Puzzle the per-layer
+     // value is correct). ref: https://github.com/ggml-org/llama.cpp/pull/14753
+-    const uint32_t n_expert_used_il = hparams.n_expert_used(il);
++    const uint32_t n_expert_used_il = std::min<uint32_t>(n_expert_used, hparams.n_expert_used(il));
+     for (uint32_t i = 0; i < n_expert_used_il; ++i) {
+         cur_experts[i] = ggml_view_2d(ctx0, experts, n_embd, n_tokens, experts->nb[2], i*experts->nb[1]);
+ 
+@@ -3875,6 +3876,38 @@ static ggml_tensor * build_attn_iswa_impl(
+         ggml_build_forward_expand(gf, mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il));
+     }
+ 
++    // BasinKV backend-agnostic query-mean capture (4 KiB/layer, 0 custom ops, 0 CPU splits)
++    if (!is_swa && !use_kv_cur && k_cur && v_cur) {
++        llama_basin_kv * basin = mctx_cur->get_basin_kv();
++        const int32_t global_idx = basin ? basin->get_global_idx(il) : -1;
++        if (basin && global_idx >= 0) {
++            ggml_tensor * t_qm = basin->get_q_mean_tensor();
++            if (t_qm && t_qm->buffer) {
++                const int64_t head_dim  = q_cur->ne[0];
++                const int64_t n_head    = q_cur->ne[1];
++                const int64_t n_embd_k  = mctx_cur->get_k_storage(il)->ne[0];
++                const int64_t n_head_kv = n_embd_k / head_dim;
++                const int64_t gqa_ratio = n_head / n_head_kv;
++
++                ggml_tensor * q_last = ggml_view_2d(ctx0, q_cur, head_dim * n_head, 1,
++                        q_cur->nb[2], (size_t) (q_cur->ne[2] - 1) * q_cur->nb[2]);
++                q_last = ggml_cont(ctx0, q_last);
++
++                ggml_tensor * q_mean = nullptr;
++                if (gqa_ratio == 1) {
++                    q_mean = ggml_reshape_1d(ctx0, q_last, n_embd_k);
++                } else {
++                    ggml_tensor * q_3d   = ggml_reshape_3d(ctx0, q_last, head_dim, gqa_ratio, n_head_kv);
++                    ggml_tensor * q_perm = ggml_cont(ctx0, ggml_permute(ctx0, q_3d, 1, 0, 2, 3));
++                    q_mean = ggml_scale(ctx0, ggml_reshape_1d(ctx0, ggml_sum_rows(ctx0, q_perm), n_embd_k),
++                            1.0f / (float) gqa_ratio);
++                }
++                ggml_tensor * qm_view = ggml_view_1d(ctx0, t_qm, n_embd_k, (size_t) global_idx * t_qm->nb[1]);
++                ggml_build_forward_expand(gf, ggml_cpy(ctx0, q_mean, qm_view));
++            }
++        }
++    }
++
+     ggml_tensor * q = q_cur;
+     ggml_tensor * k = use_kv_cur ? k_cur : mctx_cur->get_k(ctx0, il);
+     ggml_tensor * v = use_kv_cur ? v_cur : mctx_cur->get_v(ctx0, il);
+diff --git a/src/llama-kv-cache-iswa.cpp b/src/llama-kv-cache-iswa.cpp
+index 9cbf352..0c578c3 100644
+--- a/src/llama-kv-cache-iswa.cpp
++++ b/src/llama-kv-cache-iswa.cpp
+@@ -26,9 +26,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+-    const  layer_share_cb & share) :
++    const  layer_share_cb & share,
++                 uint32_t   basin_kv_window,
++                 uint32_t   basin_kv_refresh) :
+     llama_kv_cache_iswa(model, no_alloc, model.hparams, type_k, type_v, v_trans, offload, swa_full, unified,
+-            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share) {
++            kv_size, n_seq_max, n_ubatch, mem_other, filter, reuse, share, basin_kv_window, basin_kv_refresh) {
+ }
+ 
+ llama_kv_cache_iswa::llama_kv_cache_iswa(
+@@ -47,7 +49,9 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+            llama_memory_t   mem_other,
+     const layer_filter_cb & filter,
+     const  layer_reuse_cb & reuse,
+-    const  layer_share_cb & share) : unified(unified) {
++    const  layer_share_cb & share,
++                 uint32_t   basin_kv_window,
++                 uint32_t   basin_kv_refresh) : unified(unified) {
+ 
+     // chain filters
+     const layer_filter_cb filter_base = [&](int32_t il) {
+@@ -68,8 +72,11 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+ 
+     // the other layers can have a (larger) window too
+     const uint32_t n_swa_global = hparams.n_swa_global;
+-    const uint32_t size_base    = n_swa_global == 0 || swa_full ? kv_size :
++    uint32_t size_base = n_swa_global == 0 || swa_full ? kv_size :
+         std::min(kv_size, GGML_PAD(n_swa_global*(unified ? n_seq_max : 1) + n_ubatch, 256));
++    if (basin_kv_window > 0 && basin_kv_window < size_base) {
++        size_base = basin_kv_window;
++    }
+ 
+     // note: the SWA cache is always padded to 256 for performance
+     //       https://github.com/ggml-org/llama.cpp/issues/17037
+@@ -100,6 +107,10 @@ llama_kv_cache_iswa::llama_kv_cache_iswa(
+             v_trans, offload, unified, size_base, n_seq_max,
+             n_swa_global, n_swa_global ? LLAMA_SWA_TYPE_STANDARD : LLAMA_SWA_TYPE_NONE, mem_other_base, filter_base, reuse, share);
+ 
++    if (basin_kv_window > 0 && basin_kv_window < kv_size) {
++        kv_base->init_basin_kv(basin_kv_window, n_ubatch, basin_kv_refresh, no_alloc);
++    }
++
+     LLAMA_LOG_INFO("%s: creating     SWA KV cache, size = %u cells\n", __func__, size_swa);
+ 
+     kv_swa = std::make_unique<llama_kv_cache>(
+diff --git a/src/llama-kv-cache-iswa.h b/src/llama-kv-cache-iswa.h
+index 65aba2a..86207b2 100644
+--- a/src/llama-kv-cache-iswa.h
++++ b/src/llama-kv-cache-iswa.h
+@@ -28,7 +28,9 @@ public:
+                llama_memory_t   mem_other,
+         const layer_filter_cb & filter,
+         const  layer_reuse_cb & reuse,
+-        const  layer_share_cb & share);
++        const  layer_share_cb & share,
++                     uint32_t   basin_kv_window  = 0,
++                     uint32_t   basin_kv_refresh = 16);
+ 
+     llama_kv_cache_iswa(
+             const llama_model & model,
+@@ -46,7 +48,9 @@ public:
+                llama_memory_t   mem_other,
+         const layer_filter_cb & filter,
+         const  layer_reuse_cb & reuse,
+-        const  layer_share_cb & share);
++        const  layer_share_cb & share,
++                     uint32_t   basin_kv_window  = 0,
++                     uint32_t   basin_kv_refresh = 16);
+ 
+     ~llama_kv_cache_iswa() = default;
+ 
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 803882d..9fa0ef3 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-kv-cache.h"
+ 
++#include "llama-basin-kv.h"
+ #include "llama-impl.h"
+ #include "llama-io.h"
+ #include "llama-model.h"
+@@ -427,6 +428,10 @@ void llama_kv_cache::clear(bool data) {
+         v_heads[s] = 0;
+     }
+ 
++    if (basin_kv) {
++        basin_kv->reset();
++    }
++
+     if (data) {
+         for (auto & [_, buf] : ctxs_bufs) {
+             ggml_backend_buffer_clear(buf.get(), 0);
+@@ -440,6 +445,31 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+         return true;
+     }
+ 
++    if (basin_kv) {
++        if (seq_id != -1 && seq_id != 0) {
++            return false;
++        }
++        const llama_pos p0_eff = p0 < 0 ? 0 : p0;
++        const bool rm_all = (p0_eff == 0 && p1 < 0);
++        if (rm_all) {
++            basin_kv->on_seq_rm(0);
++            v_cells[0].reset();
++            v_heads[0] = 0;
++            return true;
++        }
++        if (!basin_kv->can_seq_rm(p0_eff)) {
++            return false;
++        }
++        // Rollback strictly inside the recent ring (pos >= p0_eff > archived_up_to_pos).
++        auto & cells = v_cells[0];
++        for (uint32_t i = basin_kv->get_recent_start(); i < cells.size(); ++i) {
++            if (!cells.is_empty(i) && cells.pos_in(i, p0_eff, p1 < 0 ? std::numeric_limits<llama_pos>::max() : p1)) {
++                cells.rm(i);
++            }
++        }
++        return true;
++    }
++
+     // TODO: fix incosistent handling of `seq_id < 0` and `seq_id == -1` in the codebase [TAG_LLAMA_SEQ_ID_NEG]
+     GGML_ASSERT(seq_id == -1 || (seq_id >= 0 && (size_t) seq_id < seq_to_stream.size()));
+ 
+@@ -933,6 +963,21 @@ bool llama_kv_cache::update(llama_context * lctx, bool do_shift, const stream_co
+ }
+ 
+ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch, bool cont) const {
++    if (basin_kv) {
++        if (ubatch.n_seqs_unq != 1 || ubatch.n_tokens == 0) {
++            return {};
++        }
++        slot_info res;
++        res.s0 = 0;
++        res.s1 = 0;
++        res.resize(1);
++        res.strm[0] = 0;
++        res.idxs[0].reserve(ubatch.n_tokens);
++        for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
++            res.idxs[0].push_back(basin_kv->map_pos_to_slot(ubatch.pos[i]));
++        }
++        return res;
++    }
+ 
+     if (debug > 0) {
+         for (uint32_t s = 0; s < ubatch.n_seqs_unq; ++s) {
+@@ -1147,12 +1192,25 @@ llama_kv_cache::slot_info llama_kv_cache::find_slot(const llama_ubatch & ubatch,
+     return res;
+ }
+ 
+-void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch) {
++void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool real_apply) {
+     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
+     if (other) {
+         return;
+     }
+ 
++    if (basin_kv && real_apply) {
++        std::vector<uint32_t> evicted_blocks = basin_kv->archive_before_apply(v_cells[0], ubatch.pos, ubatch.n_tokens);
++        auto & cells = v_cells[0];
++        // Clear all 16 cells of each evicted ring block before writing so no token exists in both Cold and Recent.
++        for (uint32_t sb : evicted_blocks) {
++            for (uint32_t k = 0; k < llama_basin_kv::BLOCK_SIZE; ++k) {
++                if (!cells.is_empty(sb + k)) {
++                    cells.rm(sb + k);
++                }
++            }
++        }
++    }
++
+     // keep track of the max sequence position that we would overwrite with this ubatch
+     // for non-SWA cache, this would be always empty
+     llama_seq_id seq_pos_max_rm[LLAMA_MAX_SEQ];
+@@ -1216,6 +1274,8 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+     // note: we want to preserve the invariant that all positions between [pos_min, pos_max] for each sequence
+     //       will be present in the cache. so we have to purge any position which is less than those we would overwrite
+     //       ref: https://github.com/ggml-org/llama.cpp/pull/13746#issuecomment-2916057092
++    // BasinKV preserves cold dummy positions in [N_SINKS, recent_start) and handles ring eviction explicitly.
++    if (!basin_kv) {
+     for (uint32_t s = 0; s < LLAMA_MAX_SEQ; ++s) {
+         if (seq_pos_max_rm[s] == -1) {
+             continue;
+@@ -1232,6 +1292,7 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch &
+             seq_rm(s, cells.seq_pos_min(s), seq_pos_max_rm[s] + 1);
+         }
+     }
++    }
+ 
+     // move the head at the end of the slot
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+@@ -1301,6 +1362,40 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
+     return layers[ikv].k;
+ }
+ 
++ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
++    const int32_t ikv = map_layer_ids.at(il);
++
++    return layers[ikv].v;
++}
++
++llama_kv_cache::~llama_kv_cache() = default;
++
++void llama_kv_cache::init_basin_kv(uint32_t window, uint32_t n_ubatch, uint32_t refresh_interval, bool no_alloc) {
++    if (layers.empty()) {
++        return;
++    }
++    std::vector<llama_basin_kv::layer_desc> descs;
++    descs.reserve(layers.size());
++    for (const auto & layer : layers) {
++        llama_basin_kv::layer_desc d;
++        d.il           = (int32_t) layer.il;
++        d.n_embd_k_gqa = (uint32_t) layer.k->ne[0];
++        d.n_embd_v_gqa = (uint32_t) layer.v->ne[0];
++        d.k_row_bytes  = layer.k->nb[1];
++        d.v_row_bytes  = layer.v->nb[1];
++        d.type_k       = layer.k->type;
++        d.type_v       = layer.v->type;
++        d.k_tensor     = layer.k;
++        d.v_tensor     = layer.v;
++        descs.push_back(d);
++    }
++    basin_kv = std::make_unique<llama_basin_kv>(window, n_ubatch, refresh_interval, std::move(descs));
++    ggml_backend_buffer_type_t buft = layers[0].k->buffer
++        ? ggml_backend_buffer_get_type(layers[0].k->buffer)
++        : ggml_backend_cpu_buffer_type();
++    basin_kv->alloc_q_mean_tensor(buft, no_alloc);
++}
++
+ const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {
+     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
+ 
+@@ -3166,7 +3261,7 @@ bool llama_kv_cache_context::apply() {
+         return true;
+     }
+ 
+-    kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
++    kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur], true);
+     n_kv      = kv->get_n_kv(sinfos[i_cur]);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+ 
+@@ -3271,3 +3366,15 @@ void llama_kv_cache_context::set_input_relative_pos(ggml_tensor * dst, const lla
+ void llama_kv_cache_context::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {
+     kv->get_prev_tokens(ubatch, n, res);
+ }
++
++llama_basin_kv * llama_kv_cache_context::get_basin_kv() const {
++    return kv->get_basin_kv();
++}
++
++ggml_tensor * llama_kv_cache_context::get_k_storage(int32_t il) const {
++    return kv->get_k_storage(il);
++}
++
++ggml_tensor * llama_kv_cache_context::get_v_storage(int32_t il) const {
++    return kv->get_v_storage(il);
++}
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index ffd70b7..7b8ee7c 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -12,6 +12,7 @@ struct llama_cparams;
+ struct llama_hparams;
+ struct llama_model;
+ struct llama_context;
++class llama_basin_kv;
+ 
+ //
+ // llama_kv_cache
+@@ -118,7 +119,7 @@ public:
+         // lightning indexer keys are rotated with the indexer RoPE parameters
+                        bool   is_indexer = false);
+ 
+-    ~llama_kv_cache() = default;
++    ~llama_kv_cache();
+ 
+     //
+     // llama_memory_i
+@@ -171,6 +172,10 @@ public:
+ 
+     std::vector<uint32_t> get_layer_ids() const;
+     ggml_tensor * get_k_storage(int32_t il) const;
++    ggml_tensor * get_v_storage(int32_t il) const;
++
++    void init_basin_kv(uint32_t window, uint32_t n_ubatch, uint32_t refresh_interval, bool no_alloc);
++    llama_basin_kv * get_basin_kv() const { return basin_kv.get(); }
+ 
+     const llama_kv_cells & get_cells(llama_seq_id seq_id) const;
+ 
+@@ -233,7 +238,7 @@ public:
+     slot_info find_slot(const llama_ubatch & ubatch, bool cont) const;
+ 
+     // emplace the ubatch context into slot: [sinfo.idxs[0...ubatch.n_tokens - 1]]
+-    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch);
++    void apply_ubatch(const slot_info & sinfo, const llama_ubatch & ubatch, bool real_apply = false);
+ 
+     //
+     // input API
+@@ -357,6 +362,9 @@ private:
+     // model layer id -> KV cache layer id
+     std::unordered_map<int32_t, int32_t> map_layer_ids;
+ 
++    // optional BasinKV bounded-VRAM manager (non-SWA global attention only)
++    std::unique_ptr<llama_basin_kv> basin_kv;
++
+     size_t total_size() const;
+ 
+     size_t size_k_bytes() const;
+@@ -476,6 +484,11 @@ public:
+     // see llama_kv_cache::get_prev_tokens()
+     void get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const;
+ 
++    // BasinKV accessors
++    llama_basin_kv * get_basin_kv() const;
++    ggml_tensor * get_k_storage(int32_t il) const;
++    ggml_tensor * get_v_storage(int32_t il) const;
++
+ private:
+     llama_memory_status status;
+ 
+diff --git a/src/llama-memory-hybrid-iswa.cpp b/src/llama-memory-hybrid-iswa.cpp
+index 569a09e..823afe6 100644
+--- a/src/llama-memory-hybrid-iswa.cpp
++++ b/src/llama-memory-hybrid-iswa.cpp
+@@ -1,5 +1,6 @@
+ #include "llama-memory-hybrid-iswa.h"
+ 
++#include "llama-basin-kv.h"
+ #include "llama-impl.h"
+ #include "llama-model.h"
+ #include "llama-context.h"
+@@ -29,7 +30,9 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
+                      bool   unified,
+                             /* layer filters */
+     const layer_filter_cb & filter_attn,
+-    const layer_filter_cb & filter_recr) :
++    const layer_filter_cb & filter_recr,
++                 uint32_t   basin_kv_window,
++                 uint32_t   basin_kv_refresh) :
+     hparams(model.hparams),
+     mem_attn(new llama_kv_cache_iswa(
+         model,
+@@ -48,7 +51,9 @@ llama_memory_hybrid_iswa::llama_memory_hybrid_iswa(
+             [&](int32_t il) { return !hparams.is_recr(il); }
+             : filter_attn,
+         nullptr,
+-        nullptr
++        nullptr,
++        basin_kv_window,
++        basin_kv_refresh
+     )),
+     mem_recr(new llama_memory_recurrent(
+         model,
+@@ -87,7 +92,14 @@ llama_memory_context_ptr llama_memory_hybrid_iswa::init_batch(llama_batch_allocr
+                 //   so that the rollback snapshots remain valid
+                 const uint32_t n_rs_seq = mem_recr->n_rs_seq;
+ 
+-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
++                // BasinKV: clamp ubatch so every token retains exact relative bias (< 1024)
++                // and avoids overwriting unconsumed tokens inside the recent ring.
++                uint32_t n_ubatch_eff = n_ubatch;
++                if (auto * basin = mem_attn->get_base()->get_basin_kv()) {
++                    n_ubatch_eff = std::min(n_ubatch_eff, basin->get_max_ubatch());
++                }
++
++                ubatch = balloc.split_equal(n_ubatch_eff, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+             }
+ 
+             if (ubatch.n_tokens == 0) {
+diff --git a/src/llama-memory-hybrid-iswa.h b/src/llama-memory-hybrid-iswa.h
+index 52c885a..1954d23 100644
+--- a/src/llama-memory-hybrid-iswa.h
++++ b/src/llama-memory-hybrid-iswa.h
+@@ -39,7 +39,9 @@ public:
+                      bool   unified,
+                             /* layer filters */
+     const layer_filter_cb & filter_attn = nullptr,
+-    const layer_filter_cb & filter_recr = nullptr);
++    const layer_filter_cb & filter_recr = nullptr,
++                 uint32_t   basin_kv_window  = 0,
++                 uint32_t   basin_kv_refresh = 16);
+ 
+     ~llama_memory_hybrid_iswa() = default;
+ 
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 37d01ed..de3ec11 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -29,6 +29,10 @@ struct llama_memory_params {
+ 
+     // only simulate the memory allocations
+     bool no_alloc;
++
++    // BasinKV bounded-VRAM sparse KV cache parameters (0 = disabled)
++    uint32_t basin_kv_window  = 0;
++    uint32_t basin_kv_refresh = 16;
+ };
+ 
+ // the tensor contexts and backend buffers of a memory instance
+diff --git a/src/llama-model.cpp b/src/llama-model.cpp
+index c163824..028241a 100644
+--- a/src/llama-model.cpp
++++ b/src/llama-model.cpp
+@@ -3486,7 +3486,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params,
+                             /* offload           */ cparams.offload_kqv,
+                             /* unified           */ cparams.kv_unified,
+                             /* filter_attn       */ std::move(filter_attn),
+-                            /* filter_recr       */ std::move(filter_recr));
++                            /* filter_recr       */ std::move(filter_recr),
++                            /* basin_kv_window   */ params.basin_kv_window,
++                            /* basin_kv_refresh  */ params.basin_kv_refresh);
+                     } else if (needs_mem_idx) {
+                         // sparse attention over a per-token indexer cache, in its own memory type
+                         res = new llama_memory_hybrid_idx(
+diff --git a/src/models/neutrino2-draft.cpp b/src/models/neutrino2-draft.cpp
+index aeb214e..e7d76bc 100644
+--- a/src/models/neutrino2-draft.cpp
++++ b/src/models/neutrino2-draft.cpp
+@@ -211,8 +211,6 @@ llama_model_dflash::graph_neutrino2::graph_neutrino2(const llm_graph_params & pa
+             all = cur;
+             break;
+         }
+-        // nobody reads the first row
+-        all = ggml_concat(ctx0, all ? all : cur, cur, 1);
+ 
+         ggml_tensor * packed = nullptr;
+         ggml_tensor * best   = draw(cur, pick(inp_h, step + 1), packed);
+@@ -237,13 +235,15 @@ llama_model_dflash::graph_neutrino2::graph_neutrino2(const llm_graph_params & pa
+         ggml_build_forward_expand(gf, res->t_h_nextn);
+     }
+ 
+-    // from the tokens that the head knows to the whole vocabulary
+-    const int64_t n_vocab = model.vocab.n_tokens();
+-    ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_tokens), -INFINITY);
+-    logits = ggml_set_rows(ctx0, logits, ggml_reshape_3d(ctx0, reorder(all), 1, n_vocab_draft, n_tokens), model.d2t);
+-    logits = ggml_reshape_2d(ctx0, logits, n_vocab, n_tokens);
+-    cb(logits, "result_output", -1);
++    if (!is_draft && all) {
++        // from the tokens that the head knows to the whole vocabulary
++        const int64_t n_vocab = model.vocab.n_tokens();
++        ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, n_vocab, n_tokens), -INFINITY);
++        logits = ggml_set_rows(ctx0, logits, ggml_reshape_3d(ctx0, reorder(all), 1, n_vocab_draft, n_tokens), model.d2t);
++        logits = ggml_reshape_2d(ctx0, logits, n_vocab, n_tokens);
++        cb(logits, "result_output", -1);
+ 
+-    res->t_logits = logits;
+-    ggml_build_forward_expand(gf, logits);
++        res->t_logits = logits;
++        ggml_build_forward_expand(gf, logits);
++    }
+ }
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index 46fd38d..186f09b 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -444,6 +444,9 @@ if (NOT LLAMA_USE_SYSTEM_GGML)
+     llama_build_and_test(test-alloc.cpp  LABEL "behavior backend"  LINK ggml)
+ endif()
+ 
++llama_build_and_test(test-basin-kv.cpp ${PROJECT_SOURCE_DIR}/src/llama-basin-kv.cpp LABEL "behavior" LINK ggml)
++target_include_directories(test-basin-kv PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/ggml/src)
++
+ llama_build(test-export-graph-ops.cpp)
+ if (TARGET gguf-model-data)
+     target_link_libraries(test-export-graph-ops PRIVATE gguf-model-data)
+diff --git a/tests/test-basin-kv.cpp b/tests/test-basin-kv.cpp
+new file mode 100644
+index 0000000..6984827
+--- /dev/null
++++ b/tests/test-basin-kv.cpp
+@@ -0,0 +1,192 @@
++#include "llama-basin-kv.h"
++#include "llama-kv-cells.h"
++#include "ggml.h"
++
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++#define CHECK(cond, msg) do { \
++    if (!(cond)) { \
++        std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); \
++        std::exit(1); \
++    } \
++} while (0)
++
++static void test_layout() {
++    uint32_t n_recent = 0, recent_start = 0, n_cold = 0;
++    CHECK(llama_basin_kv::compute_layout(8192, 512, n_recent, recent_start, n_cold), "W=8192 ub=512");
++    CHECK(n_recent == 1536, "W=8192 n_recent=1536");
++    CHECK(recent_start == 6656, "W=8192 recent_start=6656");
++    CHECK(n_cold == 412, "W=8192 n_cold_slots=412");
++
++    CHECK(llama_basin_kv::compute_layout(4096, 512, n_recent, recent_start, n_cold), "W=4096 ub=512");
++    CHECK(n_recent == 1536, "W=4096 n_recent=1536");
++    CHECK(recent_start == 2560, "W=4096 recent_start=2560");
++    CHECK(n_cold == 156, "W=4096 n_cold_slots=156");
++
++    CHECK(!llama_basin_kv::compute_layout(1024, 512, n_recent, recent_start, n_cold), "reject W<2048");
++    CHECK(!llama_basin_kv::compute_layout(4097, 512, n_recent, recent_start, n_cold), "reject W%16!=0");
++    std::printf("PASS: test_layout\n");
++}
++
++static void test_slot_map_and_archive_plan() {
++    const uint32_t W = 4096;
++    const uint32_t n_embd = 64;
++    llama_basin_kv::layer_desc d;
++    d.il = 5;
++    d.n_embd_k_gqa = n_embd;
++    d.n_embd_v_gqa = n_embd;
++    d.type_k = GGML_TYPE_F32;
++    d.type_v = GGML_TYPE_F32;
++    d.k_row_bytes = n_embd * sizeof(float);
++    d.v_row_bytes = n_embd * sizeof(float);
++
++    llama_basin_kv basin(W, 512, 16, { d });
++    CHECK(basin.host_bytes_used() == 0, "0 B host RAM initially");
++    CHECK(basin.get_archived_up_to() == 64, "archived_up_to starts at 64");
++    CHECK(basin.map_pos_to_slot(0) == 0, "slot 0");
++    CHECK(basin.map_pos_to_slot(4095) == 4095, "slot 4095");
++    CHECK(basin.map_pos_to_slot(4096) == 2560, "slot 4096 wraps to recent_start");
++    CHECK(basin.map_pos_to_slot(4096 + 1536) == 2560, "slot wraps after n_recent");
++
++    llama_kv_cells cells;
++    cells.resize(W);
++    for (uint32_t p = 0; p < W; ++p) {
++        cells.pos_set(p, (llama_pos) p);
++        cells.seq_add(p, 0);
++    }
++
++    // Crossing W at pos 4096 should trigger init_w + evict slot 2560 (old_pos 2560).
++    int32_t p4096 = 4096;
++    auto plan = basin.plan_archive(cells, &p4096, 1);
++    CHECK(plan.need_init_w, "need_init_w at 4096");
++    CHECK(plan.ring_block_slots.size() == 1 && plan.ring_block_slots[0] == 2560, "evict ring block 2560");
++    CHECK(plan.ring_block_pos[0] == 2560, "evicted old_pos 2560");
++
++    // Simulate commit of init_w and block 2560, then write pos 4096 into cell 2560.
++    basin.commit_init_w();
++    CHECK(basin.get_archived_up_to() == 2560, "archived_up_to == 2560 after init_w");
++    basin.commit_block(1, 2576);
++    CHECK(basin.get_archived_up_to() == 2576, "archived_up_to == 2576 after block");
++    cells.rm(2560);
++    cells.pos_set(2560, 4096);
++    cells.seq_add(2560, 0);
++
++    // Next token 4097 must NOT re-evict block 2560 (old_pos 4096, 4097 - 4096 < 1536).
++    int32_t p4097 = 4097;
++    auto plan2 = basin.plan_archive(cells, &p4097, 1);
++    CHECK(!plan2.need_init_w, "init_w already done");
++    CHECK(plan2.ring_block_slots.empty(), "no spurious re-eviction at 4097");
++
++    // Rollback tests
++    CHECK(basin.can_seq_rm(4000), "rollback above archived_up_to allowed");
++    CHECK(!basin.can_seq_rm(2576), "rollback at archived_up_to denied");
++    CHECK(!basin.can_seq_rm(100), "rollback inside cold denied");
++    CHECK(basin.can_seq_rm(0), "full reset allowed");
++    basin.on_seq_rm(0);
++    CHECK(basin.host_bytes_used() == 0, "0 B RAM after reset");
++    CHECK(!basin.is_initialized_w(), "uninitialized after reset");
++
++    std::printf("PASS: test_slot_map_and_archive_plan\n");
++}
++
++static void test_q8_0_kmean_and_topk_diff() {
++    const uint32_t W = 4096;
++    const uint32_t n_embd = 64; // multiple of 32 for Q8_0
++    const auto * traits = ggml_get_type_traits(GGML_TYPE_Q8_0);
++    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q8_0, n_embd);
++
++    llama_basin_kv::layer_desc d;
++    d.il = 5;
++    d.n_embd_k_gqa = n_embd;
++    d.n_embd_v_gqa = n_embd;
++    d.type_k = GGML_TYPE_Q8_0;
++    d.type_v = GGML_TYPE_Q8_0;
++    d.k_row_bytes = row_bytes;
++    d.v_row_bytes = row_bytes;
++
++    llama_basin_kv basin(W, 512, 16, { d });
++    const uint32_t n_slots = basin.get_n_cold_slots(); // 156
++    const size_t blk_bytes = row_bytes * llama_basin_kv::BLOCK_SIZE;
++
++    std::vector<std::vector<uint8_t>> k_store(n_slots, std::vector<uint8_t>(blk_bytes));
++    std::vector<std::vector<uint8_t>> v_store(n_slots, std::vector<uint8_t>(blk_bytes));
++    std::vector<const uint8_t *> k_ptrs(n_slots), v_ptrs(n_slots);
++    std::vector<float> row(n_embd);
++
++    for (uint32_t cb = 0; cb < n_slots; ++cb) {
++        const float val = (cb == 3) ? 4.0f : 0.01f;
++        for (uint32_t t = 0; t < llama_basin_kv::BLOCK_SIZE; ++t) {
++            for (uint32_t i = 0; i < n_embd; ++i) {
++                row[i] = (i == 0) ? val : 0.0f;
++            }
++            traits->from_float_ref(row.data(), k_store[cb].data() + t * row_bytes, n_embd);
++            traits->from_float_ref(row.data(), v_store[cb].data() + t * row_bytes, n_embd);
++        }
++        k_ptrs[cb] = k_store[cb].data();
++        v_ptrs[cb] = v_store[cb].data();
++    }
++
++    basin.archive_init_w_from_raw(0, k_ptrs.data(), v_ptrs.data(), n_slots);
++    basin.commit_init_w();
++    CHECK(basin.host_bytes_used() > 0, "host RAM allocated after init_w");
++
++    // Verify k_mean for block 3 is ~4.0 on dim 0.
++    const float * km3 = basin.get_block_k_mean(0, 3);
++    CHECK(std::fabs(km3[0] - 4.0f) < 0.05f, "q8_0 k_mean dim 0 matches ~4.0");
++    CHECK(std::fabs(km3[1]) < 0.01f, "q8_0 k_mean dim 1 matches ~0.0");
++
++    // Add 4 extra cold blocks, one of which is strongly aligned with dim 1.
++    std::vector<uint8_t> k_extra(blk_bytes), v_extra(blk_bytes);
++    for (uint32_t e = 0; e < 4; ++e) {
++        const float d1 = (e == 2) ? 10.0f : 0.0f;
++        for (uint32_t t = 0; t < llama_basin_kv::BLOCK_SIZE; ++t) {
++            for (uint32_t i = 0; i < n_embd; ++i) {
++                row[i] = (i == 1) ? d1 : 0.0f;
++            }
++            traits->from_float_ref(row.data(), k_extra.data() + t * row_bytes, n_embd);
++            traits->from_float_ref(row.data(), v_extra.data() + t * row_bytes, n_embd);
++        }
++        const uint32_t cb = basin.get_n_cold();
++        basin.archive_block_from_raw(0, cb, (int32_t) (2560 + e * 16), k_extra.data(), v_extra.data());
++        basin.commit_block(1, (int32_t) (2560 + (e + 1) * 16));
++    }
++
++    std::vector<uint8_t> sk(n_slots * blk_bytes), sv(n_slots * blk_bytes);
++    std::vector<int32_t> slots(n_slots);
++    std::vector<float> q(n_embd, 0.0f);
++    q[1] = 1.0f;
++
++    const int32_t tx1 = basin.select_and_stage(0, q.data(), n_embd, sk.data(), sv.data(), slots.data(), (int32_t) n_slots);
++    CHECK(tx1 >= 1 && tx1 <= 4, "staged missing hot block(s)");
++
++    // Same query again must transfer 0 blocks!
++    const int32_t tx2 = basin.select_and_stage(0, q.data(), n_embd, sk.data(), sv.data(), slots.data(), (int32_t) n_slots);
++    CHECK(tx2 == 0, "repeat query transfers 0 blocks");
++
++    // Verify block (n_slots + 2) is now resident in some cold slot.
++    bool found = false;
++    for (uint32_t cs = 0; cs < n_slots; ++cs) {
++        if (basin.get_slot_owner(0, cs) == (int32_t) (n_slots + 2)) {
++            found = true;
++            break;
++        }
++    }
++    CHECK(found, "needle block brought into VRAM cold slots");
++
++    // Reset releases all host chunks.
++    basin.reset();
++    CHECK(basin.host_bytes_used() == 0, "reset releases chunks to 0 B");
++    std::printf("PASS: test_q8_0_kmean_and_topk_diff\n");
++}
++
++int main() {
++    test_layout();
++    test_slot_map_and_archive_plan();
++    test_q8_0_kmean_and_topk_diff();
++    std::printf("ALL test-basin-kv PASSED\n");
++    return 0;
++}
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index d6be656..aac0232 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4910,7 +4910,13 @@ private:
+ 
+             // verify and try to accept the draft
+             {
+-                common_sampler_ptr smpl_save(common_sampler_clone(slot.smpl.get()));
++                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
++                const bool use_ckpt_tgt =
++                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
++
++                // Only the checkpoint restore path reads the saved sampler.
++                common_sampler_ptr smpl_save(use_ckpt_tgt ? common_sampler_clone(slot.smpl.get()) : nullptr);
+ 
+                 GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
+                 GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
+@@ -4937,11 +4943,6 @@ private:
+ 
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 
+-                // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+-                const bool use_ckpt_tgt =
+-                    ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
+-                    (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_RS && n_draft > llama_n_rs_seq(ctx_tgt));
+-
+                 // check for partial draft acceptance
+                 if (n_rollback > 0) {
+                     if (use_ckpt_tgt) {

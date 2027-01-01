@@ -1,0 +1,11 @@
+# Ensure patch and shell files always keep LF line endings even when cloned on Windows
+*.patch text eol=lf
+*.sh    text eol=lf
+*.py    text eol=lf
+*.yml   text eol=lf
+*.yaml  text eol=lf
+*.md    text eol=lf
+
+# Native Windows scripts use CRLF for cmd.exe / Windows PowerShell 5.1 compatibility
+*.cmd   text eol=crlf
+*.ps1   text eol=crlf

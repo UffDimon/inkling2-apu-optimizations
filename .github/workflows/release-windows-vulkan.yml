@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: MIT
+# Builds standalone static Windows x64 Vulkan binaries (llama-server.exe, llama-cli.exe,
+# llama-bench.exe, test-backend-ops.exe, test-basin-kv.exe), runs the BasinKV C++ unit-test
+# gate, and packages a zero-weight MIT-compliant release zip + SHA-256 checksum.
+
+name: Build Windows x64 Vulkan Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  windows-vulkan:
+    name: Windows x64 Vulkan (Static AVX2 + BasinKV)
+    runs-on: windows-2022
+    env:
+      VULKAN_SDK_VERSION: "1.3.296.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LunarG Vulkan SDK (glslc + headers + loader)
+        uses: humbletim/install-vulkan-sdk@v1.2.0
+        with:
+          version: ${{ env.VULKAN_SDK_VERSION }}
+          cache: true
+
+      - name: Build Neutrino-2 v2 Windows Vulkan Engine
+        shell: pwsh
+        run: |
+          .\windows\01-build-windows.ps1
+
+      - name: Run BasinKV C++ Unit-Test Gate (test-basin-kv.exe)
+        shell: pwsh
+        run: |
+          $bin = Join-Path $PWD "work\llama.cpp-v1.1.1\build-vk\bin\test-basin-kv.exe"
+          if (-not (Test-Path $bin)) {
+            $bin = Join-Path $PWD "work\llama.cpp-v1.1.1\build-vk\bin\Release\test-basin-kv.exe"
+          }
+          & $bin
+          if ($LASTEXITCODE -ne 0) { throw "test-basin-kv.exe failed!" }
+
+      - name: Package Zero-Weight MIT Windows Vulkan Starter Zip
+        shell: pwsh
+        run: |
+          $pkgName = "Neutrino-2-v2-Windows-Vulkan-x64"
+          $stage   = Join-Path $PWD "dist\$pkgName"
+          $licDir  = Join-Path $stage "licenses"
+          $srcDir  = Join-Path $stage "patches"
+          New-Item -ItemType Directory -Force -Path $stage, $licDir, $srcDir | Out-Null
+
+          $binDir = Join-Path $PWD "work\llama.cpp-v1.1.1\build-vk\bin"
+          if (-not (Test-Path (Join-Path $binDir "llama-server.exe"))) {
+            $binDir = Join-Path $binDir "Release"
+          }
+
+          foreach ($exe in @("llama-server.exe", "llama-cli.exe", "llama-bench.exe", "test-backend-ops.exe", "test-basin-kv.exe")) {
+            Copy-Item (Join-Path $binDir $exe) -Destination $stage
+          }
+
+          foreach ($scr in @("00-check-vulkan.cmd", "02-convert-weights.ps1", "03-run-server.ps1", "start.cmd")) {
+            Copy-Item (Join-Path $PWD "windows\$scr") -Destination $stage
+          }
+          Copy-Item (Join-Path $PWD "extras\loop-guard-proxy.py") -Destination $stage
+          Copy-Item (Join-Path $PWD "README.md") -Destination $stage
+          Copy-Item (Join-Path $PWD "patches\*.patch") -Destination $srcDir
+
+          # Include all required MIT notices (this repo, llama.cpp, danslo/neutrino2-vulkan, paul-cch/which-gguf)
+          Copy-Item (Join-Path $PWD "LICENSE") -Destination (Join-Path $licDir "LICENSE-inkling2-apu-optimizations-MIT.txt")
+          Copy-Item (Join-Path $PWD "work\llama.cpp-v1.1.1\LICENSE") -Destination (Join-Path $licDir "LICENSE-llama.cpp-MIT.txt")
+          if (Test-Path (Join-Path $PWD "work\neutrino2-vulkan\LICENSE")) {
+            Copy-Item (Join-Path $PWD "work\neutrino2-vulkan\LICENSE") -Destination (Join-Path $licDir "LICENSE-neutrino2-vulkan-MIT.txt")
+          }
+          @"
+          MIT License
+
+          Copyright (c) 2026 Daniel Oliveira (danslo/neutrino2-vulkan)
+          Copyright (c) 2026 paul-cch (which-gguf AVX2 trellis/nf headers)
+          Copyright (c) 2026 hirokidesuyo (BasinKV algorithm adapted to Vulkan)
+          Copyright (c) 2023-2026 The ggml authors (llama.cpp)
+
+          Permission is hereby granted, free of charge, to any person obtaining a copy
+          of this software and associated documentation files (the "Software"), to deal
+          in the Software without restriction, including without limitation the rights
+          to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+          copies of the Software, and to permit persons to whom the Software is
+          furnished to do so, subject to the following conditions:
+
+          The above copyright notice and this permission notice shall be included in all
+          copies or substantial portions of the Software.
+
+          THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+          IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+          FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+          AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+          LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+          OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+          SOFTWARE.
+          "@ | Set-Content -Encoding UTF8 (Join-Path $licDir "THIRD-PARTY-NOTICES-MIT.txt")
+
+          $zipPath = Join-Path $PWD "dist\$pkgName.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path $zipPath).Hash.ToLowerInvariant()
+          "$hash  $pkgName.zip" | Set-Content -Encoding ASCII "$zipPath.sha256"
+          Write-Host "Packaged $zipPath ($hash)"
+
+      - name: Upload Windows Vulkan Zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Neutrino-2-v2-Windows-Vulkan-x64
+          path: |
+            dist/Neutrino-2-v2-Windows-Vulkan-x64.zip
+            dist/Neutrino-2-v2-Windows-Vulkan-x64.zip.sha256
+
+      - name: Attach to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/Neutrino-2-v2-Windows-Vulkan-x64.zip
+            dist/Neutrino-2-v2-Windows-Vulkan-x64.zip.sha256

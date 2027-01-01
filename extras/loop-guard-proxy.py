@@ -4,16 +4,19 @@
 Optional, zero-dependency reverse proxy for Neutrino-2 on llama-server.
 
 Not required to test the model (llama-server's built-in WebUI works directly).
-Adds three small safeguards discovered during Vega 7 stress testing:
+Adds four lightweight safeguards discovered during Vega 7 & 680M stress testing:
   1. Thinking-loop & empty control-tag circuit breaker: catches repetitive
      reasoning loops or <|message_model|><|content_thinking|><|end_message|>
      tag loops, aborts the stalled GPU slot, and retries cleanly.
-  2. Simple English prompt prefixes (stripped before sending to the model):
+  2. Cross-turn 3-strike identical tool_calls circuit breaker (HF #18): if an
+     agent harness lets the model call the exact same tool + arguments twice in
+     a row, disables tools on the 3rd turn and prompts a final synthesis.
+  3. Simple English prompt prefixes (stripped before sending to the model):
        @code    -> temperature=0.4, reasoning_budget=256
        @think   -> reasoning_budget=2048
        @minimal -> reasoning_budget=64
-  3. Safety clamp ensuring max_tokens > reasoning_budget so callers never
-     receive an empty response truncated inside <|content_thinking|>.
+  4. Safety clamps ensuring max_tokens > reasoning_budget and rescuing
+     reasoning_budget=0 -> 64 when tools or response_format are attached.
 
 Usage:
   python3 extras/loop-guard-proxy.py --upstream http://127.0.0.1:8080 --port 8081
@@ -47,6 +50,51 @@ def detect_repetition_loop(text: str, min_repeats: int = 3, min_len: int = 24, m
     return False
 
 
+def _canonical_tool_sig(tc_list: list) -> tuple[tuple[str, str], ...] | None:
+    if not isinstance(tc_list, list) or not tc_list:
+        return None
+    sigs: list[tuple[str, str]] = []
+    for tc in tc_list:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function") or {}
+        name = str(fn.get("name") or "")
+        raw_args = fn.get("arguments") or ""
+        if isinstance(raw_args, str):
+            try:
+                norm_args = json.dumps(json.loads(raw_args), sort_keys=True, separators=(",", ":"))
+            except Exception:
+                norm_args = raw_args.strip()
+        else:
+            norm_args = json.dumps(raw_args, sort_keys=True, separators=(",", ":"))
+        if name:
+            sigs.append((name, norm_args))
+    return tuple(sigs) if sigs else None
+
+
+def detect_repeated_tool_calls(messages: list, max_identical_turns: int = 2) -> str | None:
+    """Return tool name if the trailing assistant tool-call turns repeat identically >= max_identical_turns."""
+    assistant_sigs: list[tuple[tuple[str, str], ...]] = []
+    for m in reversed(messages):
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        if role == "tool":
+            continue
+        if role == "assistant":
+            sig = _canonical_tool_sig(m.get("tool_calls") or [])
+            if sig is None:
+                break
+            assistant_sigs.append(sig)
+            if len(assistant_sigs) >= max_identical_turns:
+                if len(set(assistant_sigs[:max_identical_turns])) == 1:
+                    return assistant_sigs[0][0][0]
+                break
+        else:
+            break
+    return None
+
+
 def apply_prefixes_and_guards(raw_body: bytes) -> tuple[bytes, dict]:
     data = json.loads(raw_body.decode("utf-8"))
     msgs = data.get("messages") or []
@@ -67,6 +115,28 @@ def apply_prefixes_and_guards(raw_body: bytes) -> tuple[bytes, dict]:
                 m["content"] = txt[9:]
                 budget = 64
             break
+
+    has_tools = bool(data.get("tools"))
+    has_schema = bool(data.get("response_format"))
+
+    # Rescue reasoning_budget=0 when tools or structured schemas are active
+    # (prevents empty <|content_thinking|> tag loops and announced-but-uncalled tools)
+    if isinstance(budget, int) and budget <= 0 and (has_tools or has_schema):
+        budget = 64
+
+    # Cross-turn 3-strike identical tool-call circuit breaker (HF #18)
+    if has_tools and data.get("tool_choice") != "none":
+        repeated_tool = detect_repeated_tool_calls(msgs, max_identical_turns=2)
+        if repeated_tool:
+            data["tool_choice"] = "none"
+            msgs.append({
+                "role": "system",
+                "content": (
+                    f"Loop guard: `{repeated_tool}` was already called twice with identical arguments. "
+                    "Do not invoke more tools; answer directly using the tool results above."
+                ),
+            })
+            data["messages"] = msgs
 
     # Keep reasoning_effort fixed to preserve shortconv prompt cache; vary budget only
     data["reasoning_effort"] = "low"

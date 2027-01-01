@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Step 1: Clone pinned llama.cpp v1.1.1 + danslo/neutrino2-vulkan (8269598),
-# apply upstream Vega/Neutrino-2 patches + optional Vega 7 add-on & stability
-# backports, and build Vulkan llama-server / llama-bench / llama-cli.
+# apply upstream Vega/Neutrino-2 patches + v2 stability backports, Zen 3/Vega 7
+# AVX2/shader add-on, and v2 runtime optimizations (lazy tool grammar, draft
+# h_nextn fast-path, BasinKV), and build Vulkan binaries + verification tests.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 WORK_DIR="${WORK_DIR:-$REPO_ROOT/work}"
 LLAMA_TAG="v1.1.1"
 DANSLO_REV="82695989d15d"
-APPLY_ADDON=1
 APPLY_BACKPORTS=1
+APPLY_ADDON=1
+APPLY_V2_RUNTIME=1
 JOBS="$(nproc)"
 
 usage() {
@@ -18,25 +20,27 @@ usage() {
 Usage: ./scripts/01-build-engine.sh [options]
 
 Options:
-  --upstream-only   Build with only danslo/neutrino2-vulkan patches (skip optional
-                    MoE Top-K=6/expf4 add-on and upstream llama.cpp backports)
-  --no-addon        Skip patches/neutrino2-vega7-addon.patch
-  --no-backports    Skip patches/upstream-llama-cpp-backports.patch
-  --jobs N          Parallel build jobs (default: nproc)
-  --work-dir DIR    Build directory (default: ./work)
-  -h, --help        Show this help
+  --upstream-only    Build with only danslo/neutrino2-vulkan patches (skip optional
+                     backports, AVX2/MoE add-on, and v2 runtime optimizations)
+  --no-backports     Skip patches/upstream-llama-cpp-backports.patch (12 upstream PRs)
+  --no-addon         Skip patches/neutrino2-vega7-addon.patch (AVX2 + MoE exempt + SINGLE_DOT)
+  --no-v2-runtime    Skip patches/neutrino2-v2-runtime-opt.patch (lazy tool grammar + draft fast-path + BasinKV)
+  --jobs N           Parallel build jobs (default: nproc)
+  --work-dir DIR     Build directory (default: ./work)
+  -h, --help         Show this help
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --upstream-only) APPLY_ADDON=0; APPLY_BACKPORTS=0; shift ;;
-        --no-addon)      APPLY_ADDON=0; shift ;;
-        --no-backports)  APPLY_BACKPORTS=0; shift ;;
-        --jobs)          JOBS="$2"; shift 2 ;;
-        --work-dir)      WORK_DIR="$2"; shift 2 ;;
-        -h|--help)       usage; exit 0 ;;
-        *)               echo "Unknown option: $1" >&2; usage; exit 1 ;;
+        --upstream-only)  APPLY_BACKPORTS=0; APPLY_ADDON=0; APPLY_V2_RUNTIME=0; shift ;;
+        --no-backports)   APPLY_BACKPORTS=0; shift ;;
+        --no-addon)       APPLY_ADDON=0; shift ;;
+        --no-v2-runtime)  APPLY_V2_RUNTIME=0; shift ;;
+        --jobs)           JOBS="$2"; shift 2 ;;
+        --work-dir)       WORK_DIR="$2"; shift 2 ;;
+        -h|--help)        usage; exit 0 ;;
+        *)                echo "Unknown option: $1" >&2; usage; exit 1 ;;
     esac
 done
 
@@ -108,26 +112,35 @@ for p in "${DANSLO_PATCHES[@]}"; do
 done
 
 if [[ "$APPLY_BACKPORTS" -eq 1 ]]; then
-    echo "==> Applying 5 upstream llama.cpp stability/GCN backports..."
+    echo "==> Applying 12 upstream llama.cpp Vulkan stability/perf backports..."
     git -C "$LLAMA_DIR" apply "$REPO_ROOT/patches/upstream-llama-cpp-backports.patch"
 fi
 
 if [[ "$APPLY_ADDON" -eq 1 ]]; then
-    echo "==> Applying optional Vega 7 / Zen 3 add-on (AVX2 expf4 + INK_MOE_EXEMPT_LAYERS)..."
+    echo "==> Applying Vega 7 / Zen 3 add-on (AVX2 nf/trellis/expf4 + INK_MOE_EXEMPT_LAYERS + SINGLE_DOT)..."
     git -C "$LLAMA_DIR" apply "$REPO_ROOT/patches/neutrino2-vega7-addon.patch"
 fi
 
-echo "==> Configuring CMake (Vulkan + Release)..."
+TARGETS=(llama-server llama-bench llama-cli test-backend-ops)
+if [[ "$APPLY_V2_RUNTIME" -eq 1 ]]; then
+    echo "==> Applying v2 runtime optimizations (lazy tool grammar + draft h_nextn fast-path + Vulkan BasinKV)..."
+    git -C "$LLAMA_DIR" apply "$REPO_ROOT/patches/neutrino2-v2-runtime-opt.patch"
+    TARGETS+=(test-basin-kv)
+fi
+
+echo "==> Configuring CMake (Vulkan + Native CPU + Release)..."
 cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build-vk" -G Ninja \
     -DGGML_VULKAN=ON \
+    -DGGML_NATIVE=ON \
     -DCMAKE_BUILD_TYPE=Release
 
-echo "==> Building llama-server, llama-bench, llama-cli (-j $JOBS)..."
+echo "==> Building ${TARGETS[*]} (-j $JOBS)..."
 cmake --build "$LLAMA_DIR/build-vk" \
-    --target llama-server llama-bench llama-cli \
+    --target "${TARGETS[@]}" \
     -j "$JOBS"
 
 echo ""
 echo "Build complete!"
 echo "  Binaries: $LLAMA_DIR/build-vk/bin/"
+echo "  Optional GPU self-test: ./scripts/04-check-vulkan.sh"
 echo "  Next step: ./scripts/02-convert-weights.sh"

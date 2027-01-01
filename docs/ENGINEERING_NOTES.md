@@ -1,70 +1,78 @@
-# Engineering Notes & Empirical Benchmark Reference: Inkling 2 Mini / Neutrino-2 on AMD Vega (`gfx90c`) APUs
+# Engineering Notes & Empirical Benchmark Reference: Inkling 2 Mini / Neutrino-2 on AMD Vega (`gfx90c`) & RDNA2 (`680M`) APUs
 
-> **Audience:** Developers, Vulkan/LLM tinkerers, and AI coding agents looking for exact architecture metadata, KLD/perplexity Pareto sweeps, hardware receipts, C++ patch rationale, and negative results on a 35W AMD GCN5 Vega APU (`RADV RENOIR`).
+> **Audience:** Developers, Vulkan/LLM tinkerers, and AI coding agents looking for exact architecture metadata, KLD/perplexity Pareto sweeps, hardware receipts, C++ patch rationale, Windows/Linux Vulkan nuances, and negative results on 15W–35W AMD Vega & RDNA APUs.
 >
-> **Disclosure & Licensing:** All benchmarks, patches, and notes below were developed and measured iteratively on a 35W AMD Ryzen 5 PRO 5600GE (`RADV RENOIR` / Vega 7 `gfx90c`, 32 GB DDR4) with AI coding assistance. This repository contains **zero** personal data, model weights, or redistributed upstream patches. Our standalone delta patches are **MIT-licensed**; Neutrino-2 weights are fetched directly from Hugging Face under the **Fermion Community License 1.1** (converted `.gguf` files count as derivatives under FCL 1.1).
+> **Disclosure & Licensing:** All benchmarks, patches, and notes below were developed and measured iteratively on a **35W AMD Ryzen 5 PRO 5600GE (`RADV RENOIR` / Vega 7 `gfx90c`, 32 GB DDR4)** and a **16 GB Lenovo Yoga 7 (`Ryzen 7 7735U` / `RADV REMBRANDT` Radeon 680M, LPDDR5-6400)** with AI coding assistance. This repository contains **zero** personal data, model weights, binaries, or redistributed `danslo` patch code. Our 3 modular delta patches are **MIT-licensed**; Neutrino-2 weights are fetched directly from Hugging Face under the **Fermion Community License 1.1** (converted `.gguf` files count as derivatives under FCL 1.1).
 
 ---
 
-## 0. Machine-Readable Frozen Baseline Manifest (`2026-12-29`)
+## 0. Machine-Readable v2.0 Manifest (`2027-01-01`, supersedes `2026-12-29` Stage 12 Freeze)
 
 ```yaml
-snapshot_date: 2026-12-29
-hardware:
-  apu: "AMD Ryzen 5 PRO 5600GE (6C/12T Zen 3, 35W TDP)"
-  igpu: "Radeon Vega 7 (RADV RENOIR / gfx90c, 7 CUs, GCN5, wave64, no coopmat2, no hardware v_dot4)"
-  memory: "32 GB Dual-Channel, Dual-Rank (2x16 GB 2R DDR4-3200, ~42 GB/s sustained)"
-  gtt_kernel_params: "amdgpu.gttsize=26624 ttm.pages_limit=6815744"
-  os_driver: "Arch/CachyOS Linux, Mesa RADV 26.3.3"
+snapshot_date: 2027-01-01
+version: "v2.0 (Stage 13)"
+verified_hardware:
+  vega7_htpc:
+    apu: "AMD Ryzen 5 PRO 5600GE (6C/12T Zen 3, 35W TDP, HP ProDesk 405 G8)"
+    igpu: "Radeon Vega 7 (RADV RENOIR / gfx90c, 7 CUs, GCN5, wave64, emulated dp4a -> SINGLE_DOT=1)"
+    memory: "32 GB Dual-Channel, Dual-Rank (2x16 GB 2R DDR4-3200, ~42 GB/s sustained)"
+    gtt_kernel_params: "amdgpu.gttsize=26624 ttm.pages_limit=6815744"
+    os_driver: "Arch/CachyOS Linux, Mesa RADV 26.3.3"
+  rdna2_680m_laptop:
+    apu: "AMD Ryzen 7 7735U (8C/16T Zen 3+, 25-31W AC STAPM, Lenovo Yoga 7 16ARP8)"
+    igpu: "Radeon 680M (RADV REMBRANDT / gfx1035, 12 CUs, RDNA2, hardware dp4a -> SINGLE_DOT=0)"
+    memory: "16 GB Soldered Dual-Channel LPDDR5-6400 (stock 2.0 GiB BIOS VRAM + 6.66 GiB GTT = 8.66 GiB pool)"
+    gtt_kernel_params: "NONE (zero bootloader edits)"
+    os_driver: "Arch/CachyOS Linux, Mesa RADV 26.3.3"
 
 pinned_upstreams:
-  llama_cpp: "ggml-org/llama.cpp v1.1.1 (1579b02)"
-  neutrino2_vulkan: "danslo/neutrino2-vulkan main (8269598, all 15 patches incl. PR #6 opt-11/12 & PR #7 emulated-dot-product)"
-  neutrino2_weights: "FermionResearch/Neutrino-2 (neutrino-2-server.weights sha256:6829da9862772172, 4.80 GB)"
-  neutrino2_draft: "FermionResearch/Neutrino-2-Draft (neutrino-2-draft-server.weights, 0.24 GB converted)"
-  chat_template: "FermionResearch/Neutrino-2 commit 0a587556 (2026-12-26, HF #14 tool_call_id reverse-lookup fix)"
-  vision_mmproj: "mmproj-Inkling-2-Mini-BF16.gguf (612 MiB)"
+  llama_cpp: "ggml-org/llama.cpp v1.1.1 (1579b02545274244eb159d204218d8dfab37baf0)"
+  neutrino2_vulkan: "danslo/neutrino2-vulkan main (82695989d15d, all 15 patches)"
+  v2_patch_tree_sha: "88587cd75593d12d6a4e196b187cbfdc281b5ad1"
+  neutrino2_weights: "FermionResearch/Neutrino-2 (sha256:6829da9862772172c0b299a882e1529d4fbdf615f32700a428912c63bdeac7be)"
+  neutrino2_draft: "FermionResearch/Neutrino-2-Draft (sha256:944a3108b1f71405c511f8b38433926332d243b5d76780ad9b2b55e0db810718)"
+  vision_mmproj_q8_0: "ggml-org/Inkling-2-Mini-GGUF mmproj-Inkling-2-Mini-Q8_0.gguf (346 MB, sha256:233287272ec5ac39b4168677aba54a4c024f202410f5629fac1830e1059f8abb)"
 
-model_architecture:
-  gguf_arch: "inkling2_loop"
-  total_params: "26.4B (128 routed experts, native top-8 routing, 200,064 vocab)"
-  physical_layers: 24          # 6 Prelude (0..5) + 12 Recurrent Core (6..17) + 6 Coda (18..23)
-  loop_passes: 3               # 48 total layer visits (6 + 3*12 + 6)
-  loop_varying: false          # Fixed 3-pass checkpoint; altering pass count collapses coherence
-  attention_pattern: "5x SWA(1024) + 1x Global Full, repeating 4x"
-  global_attention_ip: [5, 11, 17, 23]   # Only 11 and 17 sit inside the recurrent loop [6..17]
-  rope_dimension_count: 0      # NoPE + relative position bias (relative_length=16, relative_extent=1024)
-  recurrent_state: "shortconv (is_recr_impl)"
-
-active_runtime_tunables:
+active_runtime_tunables_v2:
   GGML_VK_MAX_NODES_PER_SUBMIT: 400
+  GGML_VK_ALLOW_GRAPHICS_QUEUE: 1
   INK_MOE_TOP_K: 6
   INK_MOE_RECURRENT_ONLY: 1
-  INK_MOE_MAX_TOKENS: 4
+  INK_MOE_MAX_TOKENS: 8                # Matches 1 + spec-ngram-mod-n-max(7) = 8 <= GGML_VK_TB_GROUP_FEW(8)
   INK_MOE_EXEMPT_LAYERS: "9,11,17"
-  kv_cache: "q8_0 / q8_0 (131,072 ctx on 32 GB; 32,768 ctx on 16 GB)"
-  speculative: "--spec-type ngram-mod,draft-dspark --spec-draft-n-max 2 --spec-draft-n-ubatch 128"
-  sampling: "--temp 0.6 --top-p 0.95 --top-k 0 --reasoning-effort low --reasoning-budget 256 --no-reasoning-preserve"
+  kv_cache: "q8_0 / q8_0 (32K on 16gb; 131K w/ --basin-kv 4096 on 16gb-131k; 131K dense on 32gb)"
+  speculative: "--spec-type ngram-mod,draft-dspark --spec-draft-n-max 2 --spec-draft-n-ubatch 128 --spec-ngram-mod-n-match 16 --spec-ngram-mod-n-min 4 --spec-ngram-mod-n-max 7"
+  chat_template_kwargs: '{"add_generation_prompt":false}'
 
-verified_metrics_frozen:
-  llama_bench_pp128_tps: 67.23
-  llama_bench_pp512_tps: 78.42
-  llama_bench_tg64_d0_tps: 15.92
-  llama_bench_tg64_d8192_tps: 13.58
-  llama_bench_tg64_d16384_tps: 12.43
-  live_draft_prose_tps: 16.03          # 46.7% acceptance
-  live_draft_c89_tps: 17.46            # 63.7% acceptance
-  live_draft_python_tps: 19.85         # 81.9% acceptance, ast.parse PASS
-  live_draft_math_tps: 21.10           # 78.7% acceptance
-  live_vision_mmproj_tps: 20.86
-  niah_16k_recall: "4/4 (15.15 t/s decode, 63.3 t/s prefill, 69.7% draft)"
-  niah_32k_recall: "8/8 (12.35 t/s decode, 56.0 t/s prefill, 77.4% draft)"
-  kld_vs_k8_mean: 0.007128             # -36.0% vs uniform K=6 (0.011134)
-  kld_vs_k8_max: 0.1438                # -52.1% vs uniform K=6 (0.3003)
-  top1_vs_k8_pct: 97.24
-  footprint_16gb_32k_text_gtt_delta_gib: 6.30
-  footprint_16gb_32k_vision_gtt_delta_gib: 7.10
-  footprint_32gb_131k_vision_gtt_delta_gib: 8.97
+verified_metrics_v2:
+  vega7_5600ge:
+    llama_bench_pp128_tps: 66.19
+    llama_bench_pp512_tps: 78.62
+    llama_bench_tg64_d0_tps: 16.80     # +3.7% from SINGLE_DOT=1 vs 16.21 (and +5.5% vs Stage 12 15.92)
+    llama_bench_tg64_d8192_tps: 14.18  # +3.1% from SINGLE_DOT=1 vs 13.75 (and +4.4% vs Stage 12 13.58)
+    live_draft_prose_tps: 15.75        # 43.3% acceptance
+    live_draft_c89_tps: 20.01          # 89.0% acceptance (+14.6% vs Stage 12 17.46)
+    live_draft_yaml_tps: 23.67         # 83.5% acceptance (19.16 t/s w/ 10 tools @ 6,170 KV depth)
+    live_draft_math_tps: 23.56         # 88.5% acceptance (+11.7% vs Stage 12 21.10)
+    live_vision_mmproj_q8_0_tps: 21.16 # Exact OCR ('VEGA7-V2-2027')
+  rdna2_680m_ac:
+    llama_bench_pp128_tps: 309.3
+    llama_bench_pp512_tps: 335.0
+    llama_bench_tg64_d0_tps: 33.95
+    mul_mat_id_tb_peak_tflops: 4.30
+    live_draft_prose_tps: 32.48        # 43.5% acceptance
+    live_draft_c89_tps: 50.76          # 87.9% acceptance (+75% vs v1 28.95)
+    live_draft_yaml_tps: 50.54         # 81.9% acceptance
+    live_draft_math_tps: 48.30         # 88.1% acceptance (+30% vs v1 37.21)
+    live_draft_temp06_tps: 46.83       # 73.5% acceptance
+    live_vision_mmproj_q8_0_tps: 39.90 # +6.45 GiB GPU delta (zero-reboot 16 GB fit)
+    basin_kv_131k_niah: "4/4 @ 12,892 tok (W=4096, 6,765 MiB total GPU, 250.7 pp / 31.09 tg)"
+  kld_gate_v2_vs_k8:
+    mean_ppl: 3.211921                 # Identical to 6 decimals between SINGLE_DOT=0 and SINGLE_DOT=1
+    mean_kld: 0.008094
+    median_kld: 0.001304
+    max_kld: 0.090850                  # Well below 0.15 ceiling
+    top1_agreement_pct: 97.244
 ```
 
 ---
@@ -84,7 +92,8 @@ verified_metrics_frozen:
 | **9** | Fermion `Neutrino-2` Packed + `danslo/neutrino2-vulkan` `main` (`8269598`, incl. PR `#6` & `#7` Vega 7 upstreamed) | `Neutrino-2` (`4.86 GiB`) | `64K–131K` (`K8/V8`) | `67.55` | `78.97` | `15.25` (`15.08` `K8/V8`) | **-54% model size**, **+72% `pp128`**, **+24% plain `tg64`** vs. Stage 8; fixed `4.83 t/s` Vega CPU fallback |
 | **10** | `Neutrino-2-Draft` (`n-max=2`) + `131K` `K8/V8` + Vision `mmproj` | `Neutrino-2` + Draft (`5.10 GiB`) | `131K` (`K8/V8`) | `~67.2` | `78.70` | `15.08` plain (`15.1–21+` draft) | Flipped DDR4 neural-drafter penalty into `+25–40%` speedup |
 | **11** | Uniform recurrent `Top-K=6` (`MAX_TOKENS=4`) + `#447` `expf4` + `MAX_NODES=400` | `Neutrino-2` + Draft (`5.10 GiB`) | `131K` (`K8/V8`) | `67.15` | `78.72` | `16.05` plain (`15.5–22.5` draft) | Fast, but uniform loop pruning spiked Max KLD to `0.3003` |
-| **12 (Frozen)** | **Physical-layer `INK_MOE_EXEMPT_LAYERS=9,11,17` + Dec 26 `chat_template.jinja` (`HF #14`) + 5 upstream `llama.cpp` stability/GCN backports (`#34469`/`#34494`/`#35202`/`#35902`/`#34721`)** | **`Neutrino-2` + Draft (`5.10 GiB`)** | **`131K` (`K8/V8`)** | **`67.23`** | **`78.42`** | **`15.92` plain (`16.0–21.1` draft, `20.9` Vision)** | **Cut Max KLD spikes `-52%` (`0.3003 → 0.1438`) & Mean KLD `-36%` for `-0.13 t/s`; `8/8` 32K NIAH recall; `tool_call_id` fix** |
+| **12 (Frozen v1)** | **Physical-layer `INK_MOE_EXEMPT_LAYERS=9,11,17` + Dec 26 `chat_template.jinja` (`HF #14`) + 5 upstream `llama.cpp` stability/GCN backports (`#34469`/`#34494`/`#35202`/`#35902`/`#34721`)** | **`Neutrino-2` + Draft (`5.10 GiB`)** | **`131K` (`K8/V8`)** | **`67.23`** | **`78.42`** | **`15.92` plain (`16.0–21.1` draft, `20.9` Vision)** | **Cut Max KLD spikes `-52%` (`0.3003 → 0.1438`) & Mean KLD `-36%` for `-0.13 t/s`; `8/8` 32K NIAH recall; `tool_call_id` fix** |
+| **13 (`v2.0`)** | **Draft `h_nextn` fast-path (`-2.40 MB/round` `t_logits` skip) + $O(1)$ lazy tool grammar + Vega `SINGLE_DOT=1` SWAR + zero-split Vulkan `BasinKV` + `mmproj-Q8_0` + `ALLOW_GRAPHICS_QUEUE=1` + 12 upstream PRs (`#35074` Win FA, `#35717`, `#35992`, `#36316`) + AVX2 `nf`/`trellis`** | **`Neutrino-2` + Draft + `mmproj-Q8_0` (`5.43 GiB`)** | **`131K` (`K8/V8` dense or `BasinKV` `W=4096`)** | **`66.19` (`309` 680M)** | **`78.62` (`335` 680M)** | **`16.80` plain / `15.8–23.7` draft on Vega 7 (`33.95` plain / `32.5–50.8` draft on 680M)** | **Eliminated `-23.6%` 10-tool CPU cliff & dead 200K draft logits copy; `+3.7%` Vega 1-dot SWAR; `131K` context in `6.6 GiB` GPU via `BasinKV`; native Windows Vulkan kit** |
 
 ---
 
@@ -264,3 +273,46 @@ Preserved for developers/agents working on standard `IQ3_S` / dense `inkling2_lo
 | **`numinousmuses`** | [**Inkling-2-Mini-8GB-GGUF**](https://huggingface.co/numinousmuses/Inkling-2-Mini-8GB-GGUF) per-layer Hessian sensitivity insight (`9, 11, 17`) that motivated our physical-layer `INK_MOE_EXEMPT_LAYERS` sweep | Apache 2.0 / Community |
 | **`ashhart/HKV` (HorizonKV)** & **`ZelligeAI` (`BasinKV` / `SubQuad`)** | Architectural inspiration for gateway span-supersession & keyed `SCKP` caching | MIT / Research |
 | **`vengeful180-dot`**, **ISTA-DASLab**, **`daimonionnn`**, **Apple (`LoopCD`)**, **`taeholee1`**, **`Betelgeuse-AI`** | Part 1 shaders, `GSQ-RCO-IQ3_S`, Vega `gfx90c` GTT UMA tuning, `LoopCD`, tail-expert KLD, and `K8/V4` insights | Various (see upstream repos) |
+| **`paul-cch` (`which-gguf`)** & **`hirokidesuyo` (`neutrino2-cuda`)** | AVX2 CPU trellis/normal-float kernels (`nf.h`, `trellis.h`), 392-op `test-backend-ops` check, and `llama-basin-kv` core adapted to zero-split GGML/Vulkan | MIT |
+
+---
+
+## 9. v2.0 Runtime, Shader, Sparse-KV & Windows Vulkan Architecture (`2027-01-01`)
+
+### A. Draft Head `h_nextn` Fast-Path (`src/models/neutrino2-draft.cpp` & `common/speculative.cpp`)
+In `danslo`'s `draft-head.patch`, stochastic (`temp > 0`) drafting already drew tokens inside the GPU graph (`draw()`) and exported the selected token ID + top-64 softmax probabilities in `t_h_nextn` (`130` floats/row), while greedy (`temp == 0`) drafting fell back to `backend_sampling = true`, causing `neutrino2-draft.cpp` to allocate, fill (`-INFINITY`), scatter (`ggml_set_rows`), and copy a **`200,058 × 3 × 4B = 2.40 MB` `t_logits` tensor** on every single 2-token draft round!
+
+- **v2 Fix:** For `has_markov_context` (`neutrino-2-draft.gguf`), greedy requests pass `[u = -1.0f, inv_temp = 1.0f]` into `draw()` (since `cdf >= u` is immediately true at `idx = 0`, it deterministically picks exact greedy argmax while still writing true `T=1.0` top-64 softmax probabilities into `row[2 + n_cand ..]`), set `backend_sampling = false` and `batch.add(..., false)`, and skip building `t_logits` altogether when `is_draft == true`.
+- **Verified End-to-End Speedup & 5-Arm `p_min` Sweep (Radeon 680M AC, equal thermals):**
+  - **`n_max=2, p_min=0` (default winner, `45.52 tok/s` 4-domain mean):** **C89 `50.76 tok/s`** (`87.9%` acc, exact `452/514` parity), **YAML `50.54 tok/s`** (`81.9%`, exact `290/354`), **Math `48.30 tok/s`** (`88.1%`), **Prose `32.48 tok/s`** (`43.5%`, exact `272/626`), **Stochastic `temp=0.6` `46.83 tok/s`** (`73.5%`).
+  - **`n_max=2, p0=0.45, pk=0.65`:** `41.53 tok/s` mean (`48.66` C89, `46.12` YAML, `41.53` Math, `29.80` Prose) — confidence gating hurts UMA APUs because `B=3` target verification reuses unpacked 1.34-bit weights for only `~1.18×` `B=1` cost (`INK_DRAFT_P0_MIN` / `INK_DRAFT_PK_MIN` / `--spec-draft-p-min` remain exposed for experiments).
+  - **`n_max=3, p0=0.45, pk=0.65`:** `40.47 tok/s` mean (`25.81` Prose drag).
+- **Chained `ngram-mod` Cliff Fix:** Default `--spec-ngram-mod-n-max 8` produced `1 + 8 = 9` verification tokens, overflowing `GGML_VK_TB_GROUP_FEW = 8` (into the slower `NV=32` grouped pipeline) and `INK_MOE_MAX_TOKENS = 4` (reverting `K=6 → K=8`). Setting `--spec-ngram-mod-n-max 7` + `INK_MOE_MAX_TOKENS=8` gave **`+15.0%`** on structured YAML (`42.68 → 49.06 → 50.54 t/s`).
+
+### B. Eliminating the `-23.6%` 10-Tool CPU EBNF Cliff (`common/parsers/inkling.cpp`)
+Attaching 10 OpenAI tool schemas in `v1.1.1` dropped 680M decode by **`-23.6%` (`45.75 → 34.95 tok/s`)** even when no tool was called.
+- **Root Cause:** `common_chat_params_init_inkling` used the 2-argument `p.trigger_rule("tool-calls", tool_json, body + more)` with `data.grammar_lazy = false`, compiling an always-active Aho-Corasick GBNF scanner that evaluated all `200,058` vocabulary tokens on CPU at every token of `<|content_thinking|>` and normal prose.
+- **v2 Fix:** When `inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_AUTO && !has_response_format` (override: `INK_EAGER_TOOL_GRAMMAR=1`), v2 switches to 1-argument `p.trigger_rule("tool-calls", tool_json + body + more)` with `data.grammar_lazy = true` and `COMMON_GRAMMAR_TRIGGER_TYPE_WORD` on `TOOL_JSON` (`<|content_invoke_tool_json|>`). Because `<|content_invoke_tool_json|>` tokenizes to a single special token ID, `common_sampler_init` automatically promotes it to an **$O(1)$ integer `trigger_tokens` check** (`0` GBNF work until the model actually emits `<|content_invoke_tool_json|>`)! Combined with skipping `common_sampler_clone` during speculative verification unless recurrent checkpoint restore is needed, tool-enabled chat runs at full unpenalized speed while passing **4/4 functional gates** (single tool, 2-way parallel, 3-way parallel, and `tool_choice="required"`).
+
+### C. Vega 7 Carry-Free 1-Dot SWAR Trellis Shader (`SINGLE_DOT`, `constant_id = 7`)
+In `mul_mat_id_tb.comp`, `NV == 1` computed two `dotPacked4x8EXT` calls per step (`dot(inv, y) + dot(ones, y)`), whereas `NV > 1` already used carry-free SWAR `((inv & 0x7F7F7F7F) + ones) ^ (inv & 0x80808080)` (exact whenever the trellis codebook omits `-128`, which `neutrino-2-packed.gguf` does).
+- On hardware-`dp4a` GPUs (RDNA2/3/4), `dotPacked4x8EXT` is a 1-cycle instruction so adding SWAR shifts saves nothing (`SINGLE_DOT=0`).
+- On emulated-`dp4a` GCN5 Vega (`!device->integer_dot_product && !sign_table`), each `dotPacked4x8EXT` expands to ~10 integer VALU instructions. Auto-enabling `SINGLE_DOT=1` on Vega 7 jumped contention-free `llama-bench` **`tg64@d0` from `16.21 → 16.80 ± 0.02 tok/s` (`+3.7%`)** and **`tg64@d8192` from `13.75 → 14.18 ± 0.01 tok/s` (`+3.1%`)**, while `llama-perplexity --kl-divergence` matched `SINGLE_DOT=0` **bit-for-bit to all 6 decimal places** (`Mean PPL = 3.211921`, `Mean KLD = 0.008094`, `Max KLD = 0.090850`).
+
+### D. Zero-Split Vulkan `BasinKV` Bounded-VRAM Sparse KV Cache (`--basin-kv W`)
+Adapted `hirokidesuyo/neutrino2-cuda`'s backend-agnostic `llama-basin-kv.{h,cpp}` (`877` lines, zero CUDA APIs) to Vulkan/CPU without adding any custom shaders or CPU graph splits:
+- **Layout (`W = 4096`, `ub = 512`):** Only Neutrino-2's 8 Global Full Attention visits (`il ∈ {5,11,17,23,29,35,41,47}`) use `BasinKV` (the 40 SWA slots already stay bounded at `1024`). Each Global layer holds `[0..64)` pinned sinks + `[64..2560)` `156` cold 16-token block slots + `[2560..4096)` `1536`-token lossless recent ring (`>= 1024 + ub`, preserving exact relative-position bias). Evicted recent blocks archive raw `Q8_0` bytes + FP32 `k_mean` centroids in dynamic host RAM chunks (`0 B` allocated when `pos < W`).
+- **Zero-Split GGML `q_mean` Hook:** During graph build (`if (t_qm && t_qm->buffer)` so `no_alloc` memory-fit dry-runs succeed cleanly), standard GGML `VIEW` + binary-tree `ADD`/`SCALE` + `CPY` writes `4 KiB` of query means into `t_q_mean` on GPU; `refresh_decode_all()` stages top-scoring cold `Q8_0` blocks between ubatches and after speculative verification.
+- **Verified Receipt (`-c 131072 --basin-kv 4096` + Draft on stock 16 GB 680M):** Booted in **`+5,868 MiB` GPU delta (`6,765 MiB` total — `>2 GiB` below stock 8.66 GiB cap)** and scored **`4/4` (100%) NIAH recall at `12,892` tokens (`3.15×` beyond `W=4096`) at `250.7 tok/s` prefill and `31.09 tok/s` decode (`52.7%` draft acc)**.
+
+### E. `mmproj-Q8_0` Vision, Windows Adrenalin Vulkan & Verified v2 Negative Results
+1. **`mmproj-Inkling-2-Mini-Q8_0.gguf` (`346 MB` / `330 MiB` vs `612 MiB` BF16):** Saves **`-282 MiB`** GPU memory, encodes images **`9.6–11.1%` faster**, and decodes **`4.7–8.2%` faster** (`39.9 t/s` on 680M, `21.2 t/s` on Vega 7) at 100% visual/OCR parity — enabling zero-reboot `32K` + Draft + Vision on stock 16 GB laptops.
+2. **Chat-Template `<|end_message|>` Guard:** Always pass `--chat-template-kwargs '{"add_generation_prompt":false}'` (prevents leaked `<|end_message|>` tokens and tool-call breakage when callers request `reasoning_effort="none"`).
+3. **Windows 10/11 Native Vulkan Specifics (`windows/`):**
+   - Backported `ggml-org/llama.cpp PR #35074` (`flip` + `q_in_regs` CoopMat1 FlashAttention layout fix for AMD Windows Adrenalin `26.12.1+`), `#35717` (16B FA shared-memory alignment), `#35992` (`ARGMAX` via `TOP_K`), and `#36316` (radix `TOP_K`).
+   - **MSVC `/arch:AVX2` `/D__FMA__` Trap:** `cl.exe /arch:AVX2` emits FMA3 instructions and defines `__AVX2__`, but *never* defines `__FMA__`; pass `-DCMAKE_CXX_FLAGS=/D__FMA__` so `#if defined(__AVX2__) && defined(__FMA__)` activates `paul-cch`'s 16-bit trellis/normal-float AVX2 CPU tables.
+   - **CRLF Hygiene:** `.gitattributes` pins `*.patch text eol=lf` and `01-build-windows.ps1` normalizes CRLF $\rightarrow$ LF before `git apply`.
+4. **Verified v2 Negative Results (Tested & Rejected):**
+   - **Quantizing draft KV (`-ctkd q8_0 -ctvd q8_0`):** Saved only `12 MiB` (`14 → 2 MiB`) while slowing 680M decode `-3.0%` to `-4.9%`. Keep draft KV in `f16`.
+   - **`-ot 'token_embd\.weight=CPU'` on Unified-Memory APUs:** On UMA, `Vulkan_Host` pinned host memory still comes out of the Linux `GTT` / Windows WDDM shared pool (`0 MiB` GPU memory saved!) while slowing decode `-4.7%` and prefill `-9.9%`. Exposed only via opt-in `--dgpu-pin-embd` / `-Preset dgpu-8gb` for discrete 6–8 GB PCIe GPUs.
+   - **iMac `tb_few` V10.1 (`NV=4, SPLIT=1, BLOCK=2`):** Regressed Linux Mesa RADV 680M by `-6.1%` to `-10.5%` (`43.04 → 40.42` C89, `44.91 → 40.21` YAML); kept disabled behind `INK_VK_TB_FEW_V101=1`.
