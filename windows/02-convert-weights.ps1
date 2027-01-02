@@ -96,7 +96,7 @@ if (-not (Test-Path $PackedGguf) -or -not (Test-Path $DraftGguf)) {
     Fetch-Checked $DraftUrl   $DraftRaw    $DraftSha
 }
 
-Write-Host "==> Fetching latest chat_template.jinja (includes HF #14 tool_call_id fix)..."
+Write-Host "==> Fetching latest chat_template.jinja (includes HF #14 tool_call_id & HF #34 tool-prefill fixes)..."
 if (Get-Command curl.exe -ErrorAction SilentlyContinue) {
     & curl.exe -sSL --fail -o $TemplateDst $TemplateUrl
     if ($LASTEXITCODE -ne 0) { throw "Failed to download chat_template.jinja" }

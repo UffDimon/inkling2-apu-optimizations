@@ -8,8 +8,6 @@ name: Build Windows x64 Vulkan Release
 on:
   workflow_dispatch:
   push:
-    branches:
-      - 'v2-dev'
     tags:
       - 'v*'
 

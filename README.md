@@ -96,7 +96,7 @@ Open **`http://127.0.0.1:8080/`** in your browser (or point any OpenAI client / 
 ## Quick Start — Windows 10 / 11 (Native Vulkan, x64)
 
 > [!WARNING]
-> **Run natively on Windows — NOT inside WSL2!** WSL2 routes Vulkan through Microsoft's experimental `Dozen` (`dzn`) Vulkan-on-D3D12 translation layer, which lacks required subgroup/int16/int64 shader capabilities. Install the latest **AMD Software: Adrenalin Edition** driver directly from `amd.com` (our build includes `llama.cpp PR #35074` fixing FlashAttention on Adrenalin `26.12.1+`, and automatically taps full Windows WDDM Shared GPU Memory even when BIOS UMA is 512 MB).
+> **Run natively on Windows — NOT inside WSL2!** WSL2 routes Vulkan through Microsoft's non-conformant `Dozen` (`dzn`) Vulkan-on-D3D12 translation layer, which crashes the speculative draft head (`GGML_ASSERT(allow_misalign || misalign_bytes == 0)`, see [`danslo/neutrino2-vulkan#8`](https://github.com/danslo/neutrino2-vulkan/issues/8)) and adds translation overhead. Install the latest **AMD Software: Adrenalin Edition** driver directly from `amd.com` (our build includes `llama.cpp PR #35074` fixing FlashAttention on Adrenalin `26.12.1+`, and automatically taps full Windows WDDM Shared GPU Memory even when BIOS UMA is 512 MB).
 
 ### Option A: Build Locally on Windows (PowerShell)
 1. Install prerequisites via `winget` (PowerShell):
@@ -115,8 +115,9 @@ Open **`http://127.0.0.1:8080/`** in your browser (or point any OpenAI client / 
    ```
    *(On 16 GB Windows APUs where Windows caps WDDM Shared GPU Memory at 8 GB, pass `.\windows\start.cmd -Preset 16gb` for 32K or `.\windows\start.cmd -Preset 16gb-131k` for 131K via BasinKV; on 8 GB discrete GPUs, pass `-Preset dgpu-8gb`.)*
 
-### Option B: Standalone Zero-Weight Release Zip (GitHub Actions)
-- Trigger [`.github/workflows/release-windows-vulkan.yml`](./.github/workflows/release-windows-vulkan.yml) via `workflow_dispatch` (or grab a tagged release zip), extract `Neutrino-2-v2-Windows-Vulkan-x64.zip`, drop `neutrino-2-packed.gguf` (+ optional `neutrino-2-draft.gguf` and `mmproj-Inkling-2-Mini-Q8_0.gguf`) next to `start.cmd`, and double-click **`start.cmd`**.
+### Option B: Standalone Zero-Weight Release Zip (Prebuilt via GitHub Actions)
+- Download `Neutrino-2-v2-Windows-Vulkan-x64.zip` (+ `.sha256`) from [**GitHub Releases**](https://github.com/UffDimon/inkling2-apu-optimizations/releases) (or trigger [`.github/workflows/release-windows-vulkan.yml`](./.github/workflows/release-windows-vulkan.yml) via `workflow_dispatch`), extract it, run `00-check-vulkan.cmd` + `02-convert-weights.ps1 -Vision -CleanupRaw` (or drop your converted `neutrino-2-packed.gguf` + `neutrino-2-draft.gguf` + `mmproj-Inkling-2-Mini-Q8_0.gguf` next to `start.cmd`), and double-click **`start.cmd`**.
+- **Standalone guarantee:** Verified in CI via `dumpbin /dependents` (links only `vulkan-1.dll`, core Windows DLLs, and standard VC++ 2015–2022 Redistributable — zero OpenSSL or OpenMP DLLs) and `test-basin-kv.exe`.
 
 ---
 

@@ -13,8 +13,9 @@ echo.
 
 if defined WSL_DISTRO_NAME (
     echo [WARNING] WSL2 environment detected ^(%WSL_DISTRO_NAME%^)!
-    echo           Do NOT run Vulkan inside WSL2: Microsoft's Vulkan-on-D3D12 ^(Dozen/dzn^)
-    echo           layer lacks required subgroup/int16/int64 shader features for Neutrino-2.
+    echo           WSL2 routes Vulkan through Microsoft's non-conformant Dozen ^(dzn^)
+    echo           Vulkan-on-D3D12 layer, which crashes the speculative draft head
+    echo           ^(GGML_ASSERT allow_misalign^) and adds translation overhead.
     echo           Run these scripts natively in Windows PowerShell / Command Prompt instead.
     echo.
 )

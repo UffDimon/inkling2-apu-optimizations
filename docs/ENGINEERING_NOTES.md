@@ -6,10 +6,10 @@
 
 ---
 
-## 0. Machine-Readable v2.0 Manifest (`2027-01-01`, supersedes `2026-12-29` Stage 12 Freeze)
+## 0. Machine-Readable v2.0 Manifest (`2027-01-02`, supersedes `2026-12-29` Stage 12 Freeze)
 
 ```yaml
-snapshot_date: 2027-01-01
+snapshot_date: 2027-01-02
 version: "v2.0 (Stage 13)"
 verified_hardware:
   vega7_htpc:
@@ -316,11 +316,13 @@ Adapted `hirokidesuyo/neutrino2-cuda`'s backend-agnostic `llama-basin-kv.{h,cpp}
 
 ### E. `mmproj-Q8_0` Vision, Windows Adrenalin Vulkan & Verified v2 Negative Results
 1. **`mmproj-Inkling-2-Mini-Q8_0.gguf` (`346 MB` / `330 MiB` vs `612 MiB` BF16):** Saves **`-282 MiB`** GPU memory, encodes images **`9.6–11.1%` faster**, and decodes **`4.7–8.2%` faster** (`39.9 t/s` on 680M, `21.2 t/s` on Vega 7) at 100% visual/OCR parity — enabling zero-reboot `32K` + Draft + Vision on stock 16 GB laptops.
-2. **Chat-Template `<|end_message|>` Guard:** Always pass `--chat-template-kwargs '{"add_generation_prompt":false}'` (prevents leaked `<|end_message|>` tokens and tool-call breakage when callers request `reasoning_effort="none"`).
-3. **Windows 10/11 Native Vulkan Specifics (`windows/`):**
+2. **Chat-Template `<|end_message|>` & Tool-Call Guard (`HF #34` / `danslo#9`):** Fermion commit `c9134a6d` (`2027-01-02`, `HF #34`) updated `chat_template.jinja` so `suppress_thinking` with `tools` declared stops at `<|message_model|>` instead of `<|message_model|><|content_text|>`, while keeping `add_generation_prompt is not defined or add_generation_prompt` on line 186. Always fetch the latest `chat_template.jinja` (`HF #14` + `HF #34`) **and** pass `--chat-template-kwargs '{"add_generation_prompt":false}'` on `llama.cpp` so `common_chat_template_generation_prompt_impl()` never computes an empty generation prompt or leaks `<|end_message|>` when callers send `enable_thinking: false` / `reasoning_effort: "none"` (see [`danslo/neutrino2-vulkan#9`](https://github.com/danslo/neutrino2-vulkan/issues/9)).
+3. **Windows 10/11 Native Vulkan Specifics (`windows/` & CI-verified `v2.0.0` zip):**
    - Backported `ggml-org/llama.cpp PR #35074` (`flip` + `q_in_regs` CoopMat1 FlashAttention layout fix for AMD Windows Adrenalin `26.12.1+`), `#35717` (16B FA shared-memory alignment), `#35992` (`ARGMAX` via `TOP_K`), and `#36316` (radix `TOP_K`).
-   - **MSVC `/arch:AVX2` `/D__FMA__` Trap:** `cl.exe /arch:AVX2` emits FMA3 instructions and defines `__AVX2__`, but *never* defines `__FMA__`; pass `-DCMAKE_CXX_FLAGS=/D__FMA__` so `#if defined(__AVX2__) && defined(__FMA__)` activates `paul-cch`'s 16-bit trellis/normal-float AVX2 CPU tables.
+   - **MSVC Portability & Clean `/EHsc`:** `cl.exe /arch:AVX2` enables FMA3 and CMake defines `GGML_FMA` (not GCC's `__FMA__`), so `ops.cpp` checks `defined(__AVX2__) && (defined(__FMA__) || defined(GGML_FMA))` — activating `paul-cch`'s AVX2 `nf.h`/`trellis.h` LUTs without overriding `CMAKE_CXX_FLAGS` (preserving MSVC `/DWIN32 /D_WINDOWS /EHsc` with `0` `C4530` warnings). Added `#include <map>` and `#include <numeric>` to `tests/test-backend-ops.cpp` for strict MSVC STL `14.44`.
+   - **Standalone Zero-DLL Packaging (`dumpbin`-verified):** `01-build-windows.ps1` passes `-DBUILD_SHARED_LIBS=OFF -DLLAMA_OPENSSL=OFF -DGGML_OPENMP=OFF` (using `ggml`'s native Win32 threadpool) so CI builds never leak `libcrypto-3-x64.dll`, `libssl-3-x64.dll`, or `vcomp140.dll`. CI verifies `llama-server.exe` imports via `dumpbin /dependents` and passes `test-basin-kv.exe` before packaging.
    - **CRLF Hygiene:** `.gitattributes` pins `*.patch text eol=lf` and `01-build-windows.ps1` normalizes CRLF $\rightarrow$ LF before `git apply`.
+   - **Upcoming Upstream `llama.cpp` PRs Being Tracked (not yet merged as of `2027-01-02`):** `#36551` (per-key relpos distances directly inside FlashAttention shaders, eliminating the host `[n_kv, n_tokens]` I32 bias matrix) and `#36587` (deterministic exclusive-scan tie ordering in `topk_radix_select.comp`; `neutrino2-draft.cpp` already sorts top-64 candidates via `ggml_argsort`).
 4. **Verified v2 Negative Results (Tested & Rejected):**
    - **Quantizing draft KV (`-ctkd q8_0 -ctvd q8_0`):** Saved only `12 MiB` (`14 → 2 MiB`) while slowing 680M decode `-3.0%` to `-4.9%`. Keep draft KV in `f16`.
    - **`-ot 'token_embd\.weight=CPU'` on Unified-Memory APUs:** On UMA, `Vulkan_Host` pinned host memory still comes out of the Linux `GTT` / Windows WDDM shared pool (`0 MiB` GPU memory saved!) while slowing decode `-4.7%` and prefill `-9.9%`. Exposed only via opt-in `--dgpu-pin-embd` / `-Preset dgpu-8gb` for discrete 6–8 GB PCIe GPUs.

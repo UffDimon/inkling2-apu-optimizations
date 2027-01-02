@@ -40,7 +40,7 @@ $ApplyAddon     = -not ($UpstreamOnly -or $NoAddon)
 $ApplyV2Runtime = -not ($UpstreamOnly -or $NoV2Runtime)
 
 if ($env:WSL_DISTRO_NAME) {
-    Write-Warning "WSL2 detected. Build and run natively in Windows PowerShell (not WSL2 Dozen) for full AMD/NVIDIA/Intel Vulkan performance."
+    Write-Warning "WSL2 detected. Build and run natively in Windows PowerShell (not WSL2 Dozen, which crashes the draft head) for full AMD/NVIDIA/Intel Vulkan performance."
 }
 
 function Import-VsDevEnv {

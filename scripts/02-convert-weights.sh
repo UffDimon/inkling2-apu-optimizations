@@ -100,7 +100,7 @@ MMPROJ_BF16_GGUF="$MODEL_DIR/mmproj-Inkling-2-Mini-BF16.gguf"
 
 fetch_checked "$WEIGHTS_URL" "$WEIGHTS_FILE" "$WEIGHTS_SHA"
 fetch_checked "$DRAFT_URL" "$DRAFT_RAW" "$DRAFT_SHA"
-echo "==> Fetching latest chat_template.jinja (includes HF #14 tool_call_id fix)..."
+echo "==> Fetching latest chat_template.jinja (includes HF #14 tool_call_id & HF #34 tool-prefill fixes)..."
 curl -sSL --fail -o "$TEMPLATE_FILE" "$TEMPLATE_URL"
 
 if [[ "$WITH_VISION" -eq 1 ]]; then
